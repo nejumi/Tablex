@@ -47,7 +47,7 @@ Make these areas explicit in generated notebooks and reports:
 - Storytelling: each section should change what the analyst believes or knows.
 - Structure: progressive disclosure from verdict to evidence to appendix.
 - Insight quality: prioritize findings that alter evaluation, feature strategy, or runner work.
-- Originality: adapt to the dataset's actual semantics instead of reusing generic Titanic/Home Credit sections.
+- Show the observation that changed the analysis, the alternative explanation you tested and the resulting decision. Cite the data and experiment that support it.
 - Data story: row semantics, decision timing, collection process, profile boundary.
 - Target-aware EDA: target construction, distribution, imbalance/outliers, missing target values, metric suitability.
 - Leakage and availability: post-outcome fields, duplicate rows/entities, prediction-time availability, temporal leakage.
@@ -76,3 +76,13 @@ If evidence is missing, mark the area as missing/deferred and describe the next 
 - Make notebook outputs useful inside the Tablex UI: concise headings, metric cards, readable tables, charts with captions, and clear next actions.
 - If `notebook_authoring_brief` is present, read it first. Treat its source cards and sample moves as craft context for Codex, not as deterministic harness sections.
 - For `notebook_kind="model_diagnostics"`, register the notebook with `quality_manifest.model_diagnostics.checks`. Cover `permutation_importance`, `native_feature_importance`, `partial_dependence`, and `shap` using the fixed status vocabulary from Tablex. If a check cannot be run yet, say which model artifact, prediction artifact, dependency, or runtime support is missing instead of omitting the check.
+
+## Let the reader challenge the conclusion
+
+Lead with a concrete consequence in the reader's language. Explain the metric in terms of a decision and distinguish ranking, probabilities and business impact. Show the denominator and comparison population next to every consequential change. Label which observations supported selection and which independently tested it.
+
+Use the registered research history to reconstruct a decision the evidence changed. Show the expected result, the competing explanation, the isolated change, the measured difference and an example where it fails. Avoid counting repairs, reruns or packaging work as discoveries. Explain what remains uncertain in everyday language.
+
+Where different choices of cohort, period or baseline could change a conclusion, let a reader change one in native marimo. Recompute the comparison and its denominator together, give a useful default, and handle empty or tiny groups explicitly. Test the saved notebook against its saved dependencies in a fresh session. A control should answer a real question.
+
+Check the rendered table after changing a control. Format human-facing rates as percentages with a useful number of decimals, counts with separators, and small metric differences with enough precision to show their sign. Preserve numeric sorting and the unrounded values for calculations. Say whether the selection threshold is global or recomputed within each group. Show how many observations a filter excludes, and confirm the displayed counts and denominator against the underlying predictions.

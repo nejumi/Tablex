@@ -16,6 +16,7 @@ from tabular_harness.models.entities import Project
 from tabular_harness.services.codex_transcript import build_codex_cli_transcript
 from tabular_harness.services.locales import locale_is_japanese
 from tabular_harness.services.project_execution_control import project_execution_stop_requested
+from tabular_harness.services.runner_model import resolve_runner_model
 
 
 @dataclass(frozen=True)
@@ -277,7 +278,8 @@ def compose_with_codex_cli(brief: dict[str, Any]) -> CodexCompositionResult:
         workspace = Path(tmp)
         response_path = workspace / "response.txt"
         timeout_seconds = codex_response_timeout_seconds()
-        model = response_composer_model(brief)
+        runner_env = safe_env(workspace)
+        model = resolve_runner_model(response_composer_model(brief), runner_env).model
         prompt_preamble = [
             "You are Tablex's human-facing data-science agent interface.",
             "Write one concise response to the user from the structured brief below.",
@@ -323,7 +325,7 @@ def compose_with_codex_cli(brief: dict[str, Any]) -> CodexCompositionResult:
                 text=True,
                 capture_output=True,
                 timeout=timeout_seconds,
-                env=safe_env(workspace),
+                env=runner_env,
                 check=False,
                 start_new_session=True,
             )

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -20,12 +22,24 @@ DEFAULT_PROJECT_SKILL_NAMES = {
     "tablex_modeling_strategy",
     "tablex_onodera_deep_dive",
     "tablex_prediction_review",
+    "tablex_notebook_quality",
     "tabular_approach_research",
     "tabular_gradient_boosting_strategy",
     "evaluation_diagnostics_interpreter",
 }
 
 DEFAULT_LIBRARY_ASSETS: list[dict[str, Any]] = [
+    {
+        "asset_type": "skill",
+        "name": "tablex_notebook_quality",
+        "description": "Review the evidence, narrative and interactivity of native marimo notebooks.",
+        "tags": ["agent", "marimo", "reporting"],
+        "semantic_tags": ["notebook_quality", "marimo_notebook", "skill"],
+        "content": {
+            "skill_path": "skills/tablex-notebook-quality/SKILL.md",
+            "runner_guidance": ["Consult when authoring or reviewing an evidence-backed marimo notebook."],
+        },
+    },
     {
         "asset_type": "skill",
         "name": "tablex_prediction_review",
@@ -575,8 +589,26 @@ def create_library_asset(db: Session, *, store: LocalArtifactStore, payload: dic
     return asset
 
 
+def bundled_skill_files(definition: dict[str, Any]) -> dict[str, str]:
+    # Paths must come from the built-in catalog, never from library creation requests.
+    if definition["asset_type"] != "skill" or not any(definition is d for d in DEFAULT_LIBRARY_ASSETS):
+        return {}
+    content = definition["content"]
+    if "skill_path" not in content:
+        return {}
+    root = Path(os.environ.get("TABLEX_BUILTIN_SKILLS_DIR", Path(__file__).resolve().parents[4] / "skills"))
+    paths = [content["skill_path"], *content.get("reference_paths", [])]
+    try:
+        return {key: (root / Path(key).relative_to("skills")).read_text(encoding="utf-8") for key in paths}
+    except OSError:
+        # A wheel without the optional source tree can still deliver inline guidance.
+        return {}
+
+
 def library_asset_version_payload(definition: dict[str, Any]) -> dict[str, Any]:
+    files = bundled_skill_files(definition)
     return {
+        **({"bundled_files": files} if files else {}),
         "schema_version": "asset_version.v1",
         "asset_type": definition["asset_type"],
         "name": definition["name"],

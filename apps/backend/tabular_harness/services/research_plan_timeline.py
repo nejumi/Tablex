@@ -15,7 +15,6 @@ from tabular_harness.services.prediction_pipeline_contract import (
 )
 from tabular_harness.services.research_plans import (
     PLAN_CURRENT_STATUSES,
-    PLAN_MAX_TOP_LEVEL_BLOCKS,
     ResearchPlanValidationError,
     commit_research_plan_artifact_revision,
     harness_initial_research_plan_document,
@@ -23,6 +22,7 @@ from tabular_harness.services.research_plans import (
     latest_research_plan_revision,
     research_plan_artifact_links,
     research_plan_artifact_surface_target,
+    research_plan_block_has_completion_evidence,
     research_plan_block_id,
     research_plan_block_status,
     research_plan_current_work_payload,
@@ -250,9 +250,13 @@ def research_plan_payload_is_displayable_legacy(payload: Any, *, locale: str | N
     if not isinstance(payload, dict):
         return False
     blocks = clean_research_plan_timeline_blocks(payload.get("timeline_blocks"), locale=locale)
-    if not blocks:
-        return False
-    return len(blocks) <= PLAN_MAX_TOP_LEVEL_BLOCKS
+    # Legacy drafts may show partial progress. An unsupported all-done draft
+    # cannot stand in for a completed revision, regardless of chapter count.
+    return bool(blocks) and any(
+        research_plan_block_status(block) != "done" or research_plan_block_has_completion_evidence(block)
+        for block in payload.get("timeline_blocks", [])
+        if isinstance(block, dict)
+    )
 
 
 def research_plan_artifact_should_commit(artifact: Artifact, *, revision: Any | None) -> bool:
@@ -592,7 +596,7 @@ def clean_research_plan_timeline_subtasks(raw_subtasks: Any, *, locale: str | No
         return []
     statuses = {"done", "active", "pending", "blocked", "waiting", "skipped"}
     subtasks: list[dict[str, Any]] = []
-    for index, raw_subtask in enumerate(raw_subtasks[:80], start=1):
+    for index, raw_subtask in enumerate(raw_subtasks, start=1):
         if not isinstance(raw_subtask, dict):
             continue
         title = _research_plan_display_string(

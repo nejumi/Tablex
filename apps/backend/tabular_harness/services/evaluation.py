@@ -175,6 +175,7 @@ def promote_candidate_to_spec(db: Session, *, store: LocalArtifactStore, candida
         source_evaluation_candidate_id=candidate.id,
         name=f"EvaluationSpec from {candidate.name}",
         split_type=candidate.split_type,
+        split_params_json=candidate.split_params_json,
         primary_metric=candidate.primary_metric,
         secondary_metrics_json=candidate.secondary_metrics_json,
         time_column=candidate.time_column,
@@ -412,28 +413,50 @@ def generate_split_manifest(
     if source_artifact is None:
         raise ValueError("Dataset artifact not found")
     source_path = artifact_primary_path(source_artifact)
+    params = loads_json(spec.split_params_json, {})
+    seed = int(params.get("seed", seed))
+    train_fraction = float(params.get("train_fraction", train_fraction))
+    row_count = dataset.row_count or 0
+    n_folds = params.get("n_folds")
+    if n_folds is not None and (
+        spec.split_type not in {"random", "stratified"}
+        or type(n_folds) is not int or n_folds < 2 or n_folds > row_count
+        or "train_fraction" in params
+    ):
+        raise ValueError("Invalid cross-validation design for the selected data and split type")
     version = next_artifact_version(db, spec.project_id, "split_manifest", "split_manifest")
     artifact_dir = store.artifact_dir("local-org", spec.project_id, "split_manifest", "split_manifest", version)
     artifact_dir.mkdir(parents=True, exist_ok=True)
     split_path = artifact_dir / "split_manifest.parquet"
-    query = split_query(spec, source_path, train_fraction, seed)
-    con = duckdb.connect(database=":memory:")
-    con.execute(f"COPY ({query}) TO {sql_literal(str(split_path))} (FORMAT PARQUET)")
-    counts = split_counts(con, split_path)
-    stored_hash = split_path.read_bytes()
-    import hashlib
-
-    file_sha = hashlib.sha256(stored_hash).hexdigest()
-    summary = {
+    summary: dict[str, Any] = {
         "split_type": spec.split_type,
-        "train_fraction": train_fraction,
         "seed": seed,
-        "counts": {str(key): int(value) for key, value in counts.items()},
         "stratify_column": spec.stratify_column,
         "time_column": spec.time_column,
         "group_column": spec.group_column,
     }
-    summary.update(split_diagnostics(con, split_path, spec))
+    with duckdb.connect(database=":memory:") as con:
+        if n_folds is not None:
+            sizes = write_fold_assignments(
+                con, spec, source_path, split_path, n_folds=n_folds, seed=seed, row_count=row_count,
+            )
+            # Legacy counts describe a single train/validation partition. Report
+            # fold zero there and expose all partition sizes in the summary.
+            counts = {"train": row_count - sizes[0], "valid": sizes[0]}
+            summary.update(
+                n_folds=n_folds, validation_counts=sizes, counts_scope="fold_0",
+                coverage_scope="full_labeled_dataset", row_count=row_count,
+            )
+        else:
+            query = split_query(spec, source_path, train_fraction, seed)
+            con.execute(f"COPY ({query}) TO {sql_literal(str(split_path))} (FORMAT PARQUET)")
+            counts = split_counts(con, split_path)
+            summary["train_fraction"] = train_fraction
+            summary.update(split_diagnostics(con, split_path, spec))
+    summary["counts"] = counts
+    import hashlib
+
+    file_sha = hashlib.sha256(split_path.read_bytes()).hexdigest()
     store.write_manifest(
         artifact_dir,
         [StoredFile(path=split_path, sha256=file_sha, size_bytes=split_path.stat().st_size)],
@@ -953,6 +976,49 @@ def assumption_context(assumption: Assumption) -> dict[str, Any]:
     }
 
 
+def write_fold_assignments(
+    con: duckdb.DuckDBPyConnection,
+    spec: EvaluationSpec,
+    source_path: Path,
+    split_path: Path,
+    *,
+    n_folds: int,
+    seed: int,
+    row_count: int,
+) -> list[int]:
+    """Freeze held-out fold IDs without copying labels into the manifest."""
+    if spec.split_type == "stratified" and not spec.stratify_column:
+        raise ValueError("stratified folds require a stratify_column")
+    stratum = quote_ident(spec.stratify_column) if spec.split_type == "stratified" and spec.stratify_column else "0"
+    relation = read_sql(source_path, strict=True)
+    con.execute(f"""
+        CREATE TEMP TABLE fold_source AS
+        SELECT row_number() OVER () - 1 AS row_index, {stratum} AS stratum
+        FROM {relation}
+    """)
+    if con.execute(
+        "SELECT 1 FROM fold_source GROUP BY stratum HAVING stratum IS NULL OR count(*) < ? LIMIT 1",
+        [n_folds],
+    ).fetchone():
+        raise ValueError("Each stratum must be non-null and contain at least n_folds rows")
+    # Consecutive positions cycle across folds within each stratum and across
+    # boundaries. The row index breaks hash ties deterministically.
+    con.execute(f"""
+        COPY (
+          SELECT row_index, (row_number() OVER (
+              ORDER BY stratum, hash(row_index, {seed}), row_index
+          ) - 1) % {n_folds} AS fold
+          FROM fold_source ORDER BY row_index
+        ) TO {sql_literal(str(split_path))} (FORMAT PARQUET)
+    """)
+    sizes = [int(n) for _, n in con.execute(
+        "SELECT fold, count(*) FROM read_parquet(?) GROUP BY fold ORDER BY fold", [str(split_path)],
+    ).fetchall()]
+    if len(sizes) != n_folds or sum(sizes) != row_count:
+        raise ValueError("Fold membership does not cover the registered dataset")
+    return sizes
+
+
 def split_query(spec: EvaluationSpec, source_path: Path, train_fraction: float, seed: int) -> str:
     dataset_sql = read_sql(source_path)
     if spec.split_type == "random":
@@ -1321,6 +1387,7 @@ def candidate_to_dict(candidate: EvaluationCandidate) -> dict[str, Any]:
         "name": candidate.name,
         "scenario_id": candidate.scenario_id,
         "split_type": candidate.split_type,
+        "split_params": loads_json(candidate.split_params_json, {}),
         "primary_metric": candidate.primary_metric,
         "secondary_metrics": loads_json(candidate.secondary_metrics_json, []),
         "time_column": candidate.time_column,
@@ -1344,6 +1411,7 @@ def spec_to_dict(spec: EvaluationSpec) -> dict[str, Any]:
         "source_evaluation_candidate_id": spec.source_evaluation_candidate_id,
         "name": spec.name,
         "split_type": spec.split_type,
+        "split_params": loads_json(spec.split_params_json, {}),
         "primary_metric": spec.primary_metric,
         "secondary_metrics": loads_json(spec.secondary_metrics_json, []),
         "time_column": spec.time_column,

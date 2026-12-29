@@ -29,6 +29,15 @@ The product name may still change. Keep code, package names, API paths, and data
   </tr>
 </table>
 
+## Research team
+
+Open **Team** during a Full Auto session and turn on **Allow lead consultations**. The lead can keep working while Mio proposes a domain explanation and Ren challenges it. Each consultation uses two additional read-only Codex calls. The lead records whether to test, defer, or decline the proposal, with a reason and a next step. Check the Research Plan and experiment results to see which tests actually ran.
+
+- Ask a question, follow up in a thread, or request an experiment review to discuss the work with Mio and Ren. These conversations stay in the Team tab.
+- Use **Share insight** to send evidence to the active lead. Tablex marks this as human input and lists runs started afterward. Leave it unused for an autonomous benchmark.
+
+Consultations are off by default. The switch applies to the current session. See [Team discussions](docs/agent_interface_spec.md#team-discussions) for worker setup, context limits, and the message format.
+
 ## Product Contract
 
 Read [docs/agent_interface_spec.md](docs/agent_interface_spec.md) before changing Full Auto, Raw, Chat, Research Plan, or notebook behavior.

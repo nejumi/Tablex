@@ -657,6 +657,7 @@ class EvaluationCandidateRead(BaseModel):
     name: str
     scenario_id: str | None
     split_type: str
+    split_params: dict[str, Any] = Field(default_factory=dict)
     primary_metric: str
     secondary_metrics: list[str]
     time_column: str | None
@@ -678,6 +679,7 @@ class EvaluationSpecRead(BaseModel):
     source_evaluation_candidate_id: str | None
     name: str
     split_type: str
+    split_params: dict[str, Any] = Field(default_factory=dict)
     primary_metric: str
     secondary_metrics: list[str]
     time_column: str | None

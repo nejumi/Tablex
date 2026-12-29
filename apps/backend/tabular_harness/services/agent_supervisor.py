@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import psutil
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -244,17 +245,14 @@ def supervisor_lease_lost_event_is_set(
 
 
 def pid_is_alive(pid: int) -> bool:
-    try:
-        stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()
-        if len(stat_fields) > 2 and stat_fields[2] == "Z":
-            return False
-    except OSError:
-        pass
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    if pid <= 0:
         return False
-    return True
+    try:
+        return psutil.Process(pid).status() not in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
 
 
 def signal_codex_process_tree(pid: int, sig: signal.Signals) -> None:
@@ -288,17 +286,21 @@ def terminate_stale_codex_process(pid: int) -> bool:
 
 
 def pid_matches_agent_codex_process(pid: int, workspace: Path | None, session_id: str) -> bool:
+    if pid <= 0:
+        return False
     try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-    except OSError:
+        args = psutil.Process(pid).cmdline()
+    except (psutil.Error, OSError):
         return False
-    if "codex" not in cmdline or "exec" not in cmdline:
+    # Accept the native binary or a shell/node launcher. Match argv boundaries
+    # so an unrelated process with a workspace mentioned in its text cannot match.
+    if not any(Path(arg).name == "codex" and args[i + 1:i + 2] == ["exec"]
+               for i, arg in enumerate(args[:3])):
         return False
-    if session_id in cmdline:
-        return True
-    if workspace is not None and str(workspace) in cmdline:
-        return True
-    return False
+    if workspace is not None:
+        return any(arg in {"--cd", "-C"} and args[i + 1:i + 2] == [str(workspace)]
+                   for i, arg in enumerate(args))
+    return bool(session_id) and session_id in args
 
 
 def stop_main_session(db: Session, project: Project, *, record_event: bool = True) -> AgentSession | None:

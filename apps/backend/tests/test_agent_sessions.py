@@ -2988,6 +2988,25 @@ def test_default_skill_refresh_updates_existing_project_reference(tmp_path: Path
         assert refreshed_asset.latest_version_id == latest_version_id
         assert len([item for item in second_refs if item.target_asset_id == old_asset.id]) == 1
 
+        from tabular_harness.services.agent_workspace import (
+            equipped_skill_context,
+            materialize_skill_files,
+        )
+
+        workspace = tmp_path / "workspace"
+        skills = {item["name"]: item for item in equipped_skill_context(db, second_refs, workspace=workspace)}
+        for name in ("tablex_grandmaster_eda", "tablex_modeling_strategy", "tablex_onodera_deep_dive", "tablex_notebook_quality"):
+            item = skills[name]
+            assert item["delivery"] == "workspace"
+            assert item["runner_guidance"]
+            assert "bundled_files" not in item["content"]
+            expected = Path(__file__).resolve().parents[3] / "skills" / name.replace("_", "-") / "SKILL.md"
+            assert (workspace / item["skill_path"]).read_bytes() == expected.read_bytes()
+        refs = skills["tablex_grandmaster_eda"]["reference_paths"]
+        assert len(refs) == 2 and all((workspace / ref).is_file() for ref in refs)
+        assert materialize_skill_files(workspace, "a" * 64, {"skills/../SKILL.md": "bad"}) == {}
+        assert "tablex_llm_feature_augmentation" not in skills
+
 
 def test_runner_failure_backoff_counts_attempts_not_sidecar_events(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
@@ -4633,7 +4652,7 @@ def test_research_plan_contract_nudge_writes_inbox_and_chat_once(tmp_path: Path)
         request_text = request_path.read_text(encoding="utf-8")
         assert "tablex_research_plan_contract_request.v1" in request_text
         assert "commit_revision" in request_text
-        assert "top_level_plan_too_granular" in request_text
+        assert "done_node_missing_completion_evidence" in request_text
         assert ".tablex/requests/research_plan" in request_text
 
         payload = loads_json(event.payload_json, {})
@@ -9981,7 +10000,7 @@ def test_experiment_result_request_rejects_pending_research_plan_node(tmp_path: 
         )
 
 
-def test_research_plan_tool_rejects_later_done_node_before_open_predecessor(tmp_path: Path) -> None:
+def test_research_plan_tool_rejects_done_node_without_evidence(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
     Base.metadata.create_all(engine)
     store = LocalArtifactStore(tmp_path / "artifacts")
@@ -10012,7 +10031,7 @@ def test_research_plan_tool_rejects_later_done_node_before_open_predecessor(tmp_
                             },
                         ],
                     },
-                    "reason": "This should be rejected because the visible order is inconsistent.",
+                    "reason": "This should be rejected because the completion evidence is missing.",
                 },
             }
         ),
@@ -10036,7 +10055,7 @@ def test_research_plan_tool_rejects_later_done_node_before_open_predecessor(tmp_
         ack = loads_json((research_plan_acks_dir(workspace) / "bad_plan.ack.json").read_text(encoding="utf-8"), {})
         assert ack["status"] == "failed"
         issue_codes = {issue["code"] for issue in ack["error"]["issues"]}
-        assert "completed_after_open_predecessor" in issue_codes
+        assert "done_node_missing_completion_evidence" in issue_codes
         assert db.scalar(select(func.count()).select_from(ResearchPlanRevision).where(ResearchPlanRevision.project_id == project.id)) == 0
 
 
@@ -10753,7 +10772,7 @@ def test_research_plan_tool_rejects_fine_grained_top_level_node(tmp_path: Path) 
         assert db.scalar(select(func.count()).select_from(ResearchPlanRevision).where(ResearchPlanRevision.project_id == project.id)) == 0
 
 
-def test_research_plan_tool_rejects_overly_granular_top_level_plan(tmp_path: Path) -> None:
+def test_research_plan_tool_accepts_eighth_chapter_and_out_of_order_work(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
     Base.metadata.create_all(engine)
     store = LocalArtifactStore(tmp_path / "artifacts")
@@ -10779,6 +10798,7 @@ def test_research_plan_tool_rejects_overly_granular_top_level_plan(tmp_path: Pat
             "status": "active",
         }
     )
+    timeline_blocks[0] = {"id": "follow_up", "title": "Pending validation", "granularity": "chapter", "status": "pending"}
     (request_dir / "too_many_top_level.json").write_text(
         dumps_json(
             {
@@ -10802,7 +10822,7 @@ def test_research_plan_tool_rejects_overly_granular_top_level_plan(tmp_path: Pat
         session = AgentSession(
             id="as_many_plan",
             project_id=project.id,
-            goal_text="Reject overly granular top-level plans.",
+            goal_text="Investigate a new chapter while earlier validation is pending.",
             workspace_path=str(workspace),
         )
         db.add_all([project, session])
@@ -10815,10 +10835,8 @@ def test_research_plan_tool_rejects_overly_granular_top_level_plan(tmp_path: Pat
             (research_plan_acks_dir(workspace) / "too_many_top_level.ack.json").read_text(encoding="utf-8"),
             {},
         )
-        assert ack["status"] == "failed"
-        issue_codes = {issue["code"] for issue in ack["error"]["issues"]}
-        assert "top_level_plan_too_granular" in issue_codes
-        assert db.scalar(select(func.count()).select_from(ResearchPlanRevision).where(ResearchPlanRevision.project_id == project.id)) == 0
+        assert ack["status"] == "succeeded", ack
+        assert db.scalar(select(func.count()).select_from(ResearchPlanRevision).where(ResearchPlanRevision.project_id == project.id)) == 1
 
 
 def test_codex_authored_marimo_notebook_is_auto_registered_on_workspace_ingest(tmp_path: Path) -> None:
@@ -13077,12 +13095,12 @@ def test_research_plan_ingest_rejects_invalid_workspace_plan_without_canonical_r
         ]
         rejection_payload = loads_json(events[1].payload_json, {})
         issue_codes = {issue["code"] for issue in rejection_payload["issues"]}
-        assert "completed_after_open_predecessor" in issue_codes
+        assert "done_node_missing_completion_evidence" in issue_codes
         rejection_path = research_plan_artifact_rejection_path(workspace)
         assert rejection_path.exists()
         rejection_text = rejection_path.read_text(encoding="utf-8")
         assert "tablex_research_plan_artifact_rejection.v1" in rejection_text
-        assert "completed_after_open_predecessor" in rejection_text
+        assert "done_node_missing_completion_evidence" in rejection_text
         assert ".tablex/requests/research_plan/<new_request_id>.json" in rejection_text
         chat_artifact = db.scalar(
             select(Artifact).where(Artifact.project_id == project.id, Artifact.asset_type == "agent_chat_turn")
@@ -13805,3 +13823,53 @@ def test_published_raw_codex_transcript_is_ingested_as_session_artifact(tmp_path
         metadata = loads_json(artifact.metadata_json, {})
         assert metadata["transcript_kind"] == "codex_cli_stdout_jsonl"
         assert artifact_primary_path(artifact).read_text(encoding="utf-8").startswith('{"type":"turn.started"')
+
+
+def test_exploration_history_and_candidate_promotion(tmp_path: Path) -> None:
+    from tabular_harness.api.routes import leaderboard, list_runs
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    Base.metadata.create_all(engine)
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    workspace = tmp_path / "workspace"
+    requests = experiment_requests_dir(workspace)
+    requests.mkdir(parents=True)
+    with sessionmaker(engine)() as db:
+        project = Project(id="p_stage", name="Stages")
+        session = AgentSession(id="as_stage", project_id=project.id, goal_text="Test", workspace_path=str(workspace))
+        db.add_all([project, session])
+        db.commit()
+
+        def register(request_id: str, **overrides: Any) -> dict[str, Any]:
+            item = {
+                "model_id": "lgbm", "model_description": "Arrears over 90 days",
+                "features_used": ["arrears"], "metrics": {"roc_auc": 0.78}, "seed": 1, **overrides,
+            }
+            request = {
+                "schema_version": "tablex_experiment_result_request.v1", "request_id": request_id,
+                "operation": "register_runs", "payload": {"runs": [item]},
+            }
+            (requests / f"{request_id}.json").write_text(dumps_json(request), encoding="utf-8")
+            ingest_session_workspace_outputs(db, store=store, project=project, session=session, workspace=workspace)
+            db.commit()
+            return dict(loads_json((experiment_acks_dir(workspace) / f"{request_id}.ack.json").read_text(), {}))
+
+        trial = register("probe", run_stage="exploration")["result"]
+        assert trial["registered_runs"][0]["run_stage"] == "exploration"
+        assert trial["pipeline_registration"]["missing_count"] == 0
+        assert trial["model_diagnostics_artifacts"]["missing_count"] == 0
+        assert trial["model_diagnostics_notebook"]["missing_count"] == 0
+        assert "leaderboard" not in trial["visible_surfaces"]
+        assert trial["chat_artifact_id"] is None
+        assert list_runs(project.id, db)[0]["run_stage"] == "exploration"
+        assert leaderboard(project.id, db) == []
+        assert db.scalar(select(func.count()).select_from(DeliverableExpectation)) == 0
+        candidate = register("candidate")["result"]
+        assert candidate["registered_runs"][0]["run_stage"] == "candidate"
+        assert candidate["pipeline_registration"]["missing_count"] == 1
+        assert register("retry")["result"]["duplicate_count"] == 1
+        assert register("seed", seed=2)["result"]["registered_count"] == 1
+        assert register("alt", model_id="xgb")["result"]["registered_count"] == 1
+        assert len(leaderboard(project.id, db)) == 3
+        assert register("invalid", run_stage="typo")["status"] == "failed"
+        assert len(list_runs(project.id, db)) == 4

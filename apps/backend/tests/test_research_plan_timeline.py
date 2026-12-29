@@ -1887,3 +1887,51 @@ def test_research_plan_allows_renaming_open_deliverable_contract_when_expected_o
 
         assert timeline["contract_validation"]["status"] == "ok"
         assert timeline["blocks"][0]["id"] == "domain_and_literature_scan"
+
+
+def test_record_subtask_creates_revisions_without_losing_prior_work(tmp_path: Path) -> None:
+    import pytest
+    from tabular_harness.services.agent_requests.research_plan import (
+        execute_research_plan_tool_request,
+    )
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'revisions.db'}")
+    Base.metadata.create_all(engine)
+    with sessionmaker(engine, autoflush=False)() as db:
+        project = Project(id="p_loop", name="Loop")
+        db.add(project)
+        db.flush()
+        initial = commit_research_plan_revision(
+            db, project_id=project.id, author_type="codex", reason="Start",
+            document={"schema_version": "research_plan.v2", "timeline_blocks": [
+                {"id": "compare", "title": "Compare", "status": "active", "granularity": "chapter",
+                 "deliverable_contract": {"expected_outputs": ["leaderboard_entry"]}},
+                {"id": "report", "title": "Report", "status": "pending", "granularity": "chapter",
+                 "deliverable_contract": {"expected_outputs": ["report"]}},
+            ]}, strict_validation=True,
+        ).revision
+
+        def record(key: str, status: str, **extra: str) -> str:
+            result = execute_research_plan_tool_request(
+                db, project=project, workspace=tmp_path, operation="record_subtask",
+                payload={"node_id": "compare", "reason": "Different effects by cohort",
+                         "subtask": {"id": key, "title": key, "detail": "Repeat on held-out rows",
+                                     "status": status}, **extra},
+                latest_artifact_for_workspace_path_fn=lambda *args, **kwargs: None,
+            )
+            return str(result["revision_id"])
+
+        first = record("A", "active")
+        assert first == record("A", "active")
+        second = record("B", "pending")
+        with pytest.raises(ValueError, match="Stale"):
+            record("A", "done", parent_revision_id=first)
+        with pytest.raises(ValueError, match="artifact_id"):
+            record("C", "active", artifact_id="other")
+        final = record("A", "done", parent_revision_id=second)
+        active = latest_research_plan_revision(db, project_id=project.id)
+        assert active and active.id == final and active.parent_revision_id == second
+        blocks = loads_json(active.document_json, {})["timeline_blocks"]
+        start = loads_json(initial.document_json, {})["timeline_blocks"]
+        assert start[1] == blocks[1] and not start[0].get("subtasks")
+        assert [(t["id"], t["status"]) for t in blocks[0]["subtasks"]] == [("A", "done"), ("B", "pending")]

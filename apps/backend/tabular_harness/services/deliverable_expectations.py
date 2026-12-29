@@ -18,6 +18,7 @@ from tabular_harness.models.entities import (
     utc_now,
 )
 from tabular_harness.services.agent_inbox import write_inbox_entry
+from tabular_harness.services.experiment_run_semantics import is_exploration
 
 DELIVERABLE_EXPECTATION_KINDS = {
     "data_understanding_notebook",
@@ -132,7 +133,7 @@ def create_run_model_diagnostics_notebook_expectations(
 ) -> list[DeliverableExpectation]:
     expectations: list[DeliverableExpectation] = []
     for run in runs:
-        if run.project_id != project.id:
+        if run.project_id != project.id or is_exploration(run):
             continue
         expectations.append(
             upsert_deliverable_expectation(
@@ -336,6 +337,7 @@ def deliverable_expectations_for_run_ids(
         run_id = run_id_from_subject_ref(expectation.subject_ref)
         if run_id is None:
             continue
+        projected = expectation_to_dict(expectation)
         if expectation.kind == "model_diagnostics_notebook" and expectation.status == "fulfilled":
             artifact = db.get(Artifact, expectation.fulfilled_by_artifact_id) if expectation.fulfilled_by_artifact_id else None
             metadata = loads_json(artifact.metadata_json, {}) if artifact is not None else {}
@@ -345,21 +347,18 @@ def deliverable_expectations_for_run_ids(
                 or metadata.get("notebook_kind") != "model_diagnostics"
                 or metadata.get("run_id") != run_id
             ):
-                expectation.status = "open"
-                expectation.fulfilled_by_artifact_id = None
-                expectation.fulfilled_at = None
-                expectation.notification_sent_at = None
-                expectation.updated_at = utc_now()
-                current = loads_json(expectation.metadata_json, {})
-                expectation.metadata_json = dumps_json(
-                    {
-                        **current,
+                projected.update(
+                    status="open",
+                    fulfilled_by_artifact_id=None,
+                    fulfilled_at=None,
+                    notification_sent_at=None,
+                    metadata={
+                        **projected["metadata"],
                         "reopened_reason": "missing_exact_run_notebook",
                         "previous_shared_notebook_artifact_id": artifact.id if artifact is not None else None,
-                    }
+                    },
                 )
-        by_run.setdefault(run_id, []).append(expectation_to_dict(expectation))
-    db.flush()
+        by_run.setdefault(run_id, []).append(projected)
     return by_run
 
 

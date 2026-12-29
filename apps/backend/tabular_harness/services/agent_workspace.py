@@ -94,6 +94,7 @@ from tabular_harness.services.agent_session_results import (
     experiment_requests_dir,
 )
 from tabular_harness.services.artifacts import LocalArtifactStore, artifact_primary_path
+from tabular_harness.services.research_history import refresh_research_history
 from tabular_harness.services.research_plan_timeline import (
     research_plan_contract_validation_summary,
 )
@@ -104,6 +105,7 @@ from tabular_harness.services.research_plans import (
     latest_research_plan_revision,
     research_plan_revision_document,
 )
+from tabular_harness.services.solution_library import workspace_solution_library
 
 SESSION_INTERNAL_DIR = ".tablex"
 SESSION_INBOX_DIR = "inbox"
@@ -150,6 +152,7 @@ def prepare_session_workspace(
     (workspace / "artifacts").mkdir(parents=True, exist_ok=True)
     (workspace / SESSION_INTERNAL_DIR / SESSION_INBOX_DIR).mkdir(parents=True, exist_ok=True)
     ensure_session_python_shims(workspace)
+    (workspace / SESSION_INTERNAL_DIR / "requests" / "team").mkdir(parents=True, exist_ok=True)
     research_plan_requests_dir(workspace).mkdir(parents=True, exist_ok=True)
     research_plan_acks_dir(workspace).mkdir(parents=True, exist_ok=True)
     research_requests_dir(workspace).mkdir(parents=True, exist_ok=True)
@@ -174,7 +177,7 @@ def prepare_session_workspace(
     compute_acks_dir(workspace).mkdir(parents=True, exist_ok=True)
     write_session_context_file(db, project=project, session=session)
     (workspace / ".tablex" / "GOAL.md").write_text(session.goal_text, encoding="utf-8")
-    (workspace / SESSION_INTERNAL_DIR / SESSION_PROTOCOL_FILENAME).write_text(session_protocol_text(), encoding="utf-8")
+    (workspace / SESSION_INTERNAL_DIR / SESSION_PROTOCOL_FILENAME).write_text(session_protocol_text(db, session), encoding="utf-8")
     return workspace
 
 
@@ -465,6 +468,7 @@ def write_session_context_file(
         if not manifest_path.is_file():
             raise RuntimeError(f"AgentSession data manifest was not created: {manifest_path}")
         context = build_session_context(db, project=project, session=session, response_locale=response_locale)
+        refresh_research_history(db, project.id, workspace)
         path.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError as exc:
         raise RuntimeError(f"AgentSession context could not be written: {path}") from exc
@@ -558,6 +562,7 @@ def session_evaluation_spec(spec: EvaluationSpec | None) -> dict[str, Any] | Non
         "source_evaluation_candidate_id": spec.source_evaluation_candidate_id,
         "name": spec.name,
         "split_type": spec.split_type,
+        "split_params": loads_json(spec.split_params_json, {}),
         "primary_metric": spec.primary_metric,
         "secondary_metrics": loads_json(spec.secondary_metrics_json, []),
         "time_column": spec.time_column,
@@ -597,7 +602,7 @@ def build_session_context(
         ).all()
     )
     response_locale = response_locale.strip() if isinstance(response_locale, str) and response_locale.strip() else latest_project_response_locale(db, project)
-    equipped_skills = equipped_skill_context(db, skill_references)
+    equipped_skills = equipped_skill_context(db, skill_references, workspace=workspace)
     evaluation_spec = latest_approved_spec(db, project.id)
     split_manifest = latest_split_for_spec(db, evaluation_spec.id) if evaluation_spec is not None else None
     registered_evaluation = evaluation_context(evaluation_spec, split_manifest)
@@ -614,6 +619,7 @@ def build_session_context(
         "project": {
             "id": project.id,
             "name": project.name,
+            "description": project.description,
             "task_type": project.task_type,
             "target_column": project.target_column,
             "current_phase": project.current_phase,
@@ -636,6 +642,8 @@ def build_session_context(
                 "nothing should be adopted, register no_findings with the searched queries and rationale."
             ),
         },
+        "research_history": ".tablex/research_history.json",
+        "solution_library": workspace_solution_library(workspace),
         "prior_research_status": prior_research_status_context(db, project_id=project.id),
         "session": {"id": session.id, "turn_index": session.turn_index, "codex_thread_id": session.codex_thread_id},
         "evaluation_spec": session_evaluation_spec(evaluation_spec),
@@ -721,7 +729,7 @@ def build_session_context(
                 "When the project plan changes, write outputs/research_plan.json as a draft if useful. Every "
                 "commit_revision tool request must submit the whole next document with a non-empty timeline_blocks array. "
                 "Tablex renders those blocks directly; after the initial anchors, Codex may append, refine, supersede, or branch them. "
-                "Keep top-level timeline_blocks coarse and capped at 7 nodes: use granularity chapter, phase, or milestone. Put individual analyses, "
+                "Keep timeline_blocks at chapter, phase, or milestone granularity. Pending chapters need not run in display order. Put individual analyses, "
                 "model attempts, diagnostics, notebook sections, and reports in subtasks, ExperimentRuns, artifacts, or completion evidence. "
                 "Completed nodes are append-only: keep them visible and add follow-up nodes when more work is needed. "
                 "For validated tool commits, exactly one open top-level node should be active/waiting/blocked, and a done node needs "
@@ -736,6 +744,7 @@ def build_session_context(
                 "schema_version": "tablex_research_plan_request.v1",
                 "operations": [
                     "commit_revision",
+                    "record_subtask",
                     "set_current_work",
                     "attach_artifact",
                     "request_human_attention",
@@ -745,9 +754,17 @@ def build_session_context(
                     "current plan node, link an output artifact to a node, or create a human-attention question. "
                     "Use a new request_id and file for each operation, then read the matching ack JSON."
                 ),
+                "record_subtask_contract": {
+                    "purpose": "Append a question under a visible chapter. Use the latest parent_revision_id to update it.",
+                    "payload": {
+                        "node_id": "<chapter id>", "reason": "<finding that changed the plan>",
+                        "artifact_id": "<optional supporting artifact id>",
+                        "subtask": {"id": "<stable id>", "title": "<question>", "status": "active",
+                                    "detail": "<discriminating test>", "evidence": "<observation>"},
+                    },
+                },
                 "commit_revision_contract": {
                     "top_level_granularity": ["chapter", "phase", "milestone"],
-                    "max_top_level_nodes": 7,
                     "current_rule": "If any top-level work remains open, exactly one top-level node should be active, waiting, or blocked.",
                     "done_rule": (
                         "A done node must include completion_evidence/supporting_artifacts or no_output_required with rationale. "
@@ -864,6 +881,12 @@ def build_session_context(
                     "fold_column",
                     "rolling_forward",
                 ],
+                "training_owner": "main_session",
+                "training_instruction": "Split requests only materialize row assignments. Choose and train your own baselines.",
+                "cross_validation": (
+                    "For random and stratified splits use params.n_folds >= 2 for one held-out fold per row. "
+                    "Omit n_folds for a single holdout. Choose the design from the task and check the saved summary."
+                ),
                 "example_propose_request": {
                     "schema_version": EVALUATION_REQUEST_SCHEMA_VERSION,
                     "request_id": "propose_stratified_auc_001",
@@ -873,7 +896,7 @@ def build_session_context(
                         "secondary_metrics": ["pr_auc", "log_loss"],
                         "split_policy": {
                             "kind": "stratified",
-                            "params": {"n_folds": 5, "seed": 42, "stratify_column": "TARGET"},
+                            "params": {"n_folds": 5, "seed": 42, "stratify_column": "<label_column>"},
                         },
                         "rationale": "Use class-stratified folds because the target is imbalanced.",
                         "provisional_assumption": "No external holdout has been provided yet.",
@@ -890,7 +913,12 @@ def build_session_context(
                 "request_dir": ".tablex/requests/experiments",
                 "ack_dir": ".tablex/acks/experiments",
                 "schema_version": "tablex_experiment_result_request.v1",
-                "operations": ["register_runs"],
+                "operations": ["register_runs", "attach_evidence"],
+                "attach_evidence": (
+                    "If a run's evidence status is missing or invalid, send a new request id with operation "
+                    "attach_evidence and payload {run_id, experiment_evidence}. Keep the original metrics and "
+                    "split. Registered evidence cannot be overwritten. Do not register a second experiment for a repair."
+                ),
                 "description": (
                     "Use this fixed JSON request/ack channel when model or evaluation results should become "
                     "Tablex ExperimentRun records. Each run must include a stable "
@@ -899,9 +927,14 @@ def build_session_context(
                     "prediction smoke validation, reproduces the registered metrics, and remains downloadable for local use. "
                     "After registering runs, inspect result.pipeline_registration in the ack; if it is missing or partial, "
                     "create one complete model-specific bundle and one register_prediction_pipeline request per run. Do not remove "
-                    "or merge away a run to clear the missing count. Modeling/reporting is incomplete until every run is prediction-ready."
+                    "or merge away a run to clear the missing count. Every candidate needs a prediction runtime. Exploration runs are exempt."
                 ),
                 "register_runs_contract": {
+                    "run_stage": (
+                        "Per run, candidate (default) requires a validated prediction runtime. Explicit exploration "
+                        "records a research trial in run history only. To promote, register a new candidate with "
+                        "a new source_key, parent_run_id in experiment_evidence, and the corresponding predictions."
+                    ),
                     "research_plan_link": (
                         "When a ResearchPlan exists, every model/evaluation result must name the visible plan node. "
                         "For .tablex/requests/experiments use payload.research_plan_node_id; for artifacts/model_results.json "
@@ -916,6 +949,27 @@ def build_session_context(
                         "and links the resulting ExperimentRuns back to the evidence artifact and visible ResearchPlan node."
                     ),
                     "required_run_fields": ["model_id", "model_description", "features_used", "metrics"],
+                    "experiment_evidence_example": {
+                        "schema_version": "experiment_evidence.v1",
+                        "hypothesis": {
+                            "statement": "<mechanism>", "expected_observation": "<falsifiable prediction>",
+                            "origin": "<data observation or source and finding>", "alternative": "<rival explanation>",
+                        },
+                        "change_set": {"description": "<isolated change from the parent>"},
+                        "evaluation": {
+                            "split_manifest_id": "<registered split id>", "primary_metric": "mae",
+                            "aggregate_value": 1.25, "coverage_scope": "split_manifest_validation",
+                            "fold_values": [{"fold": "valid", "value": 1.25}],
+                        },
+                        "artifacts": {"validation_predictions": "<registered artifact id>"},
+                        "learning": {"verdict": "mixed", "remaining_uncertainty": "<unresolved discrepancy>"},
+                        "decision": {"action": "defer", "reason": "<evidence>", "next_question": "<test>"},
+                    },
+                    "evidence_options": {
+                        "learning.verdict": ["supported", "mixed", "not_supported", "inconclusive"],
+                        "decision.action": ["retain_and_refine", "retain", "combine", "defer", "reject"],
+                        "cross_validation": "Use full_labeled_dataset, artifacts.oof_predictions and actual fold ids.",
+                    },
                     "recommended_run_fields": [
                         "model_label",
                         "feature_summary",
@@ -1462,7 +1516,35 @@ def research_plan_revision_context(revision: ResearchPlanRevision) -> tuple[dict
     )
 
 
-def equipped_skill_context(db: Session, references: list[AssetReference]) -> list[dict[str, Any]]:
+def materialize_skill_files(workspace: Path, digest: str, files: Any) -> dict[str, str]:
+    """Publish only versioned Markdown below the managed directory. Never overwrite session files."""
+    if not isinstance(files, dict) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        return {}
+    paths: dict[str, str] = {}
+    for key, text in files.items():
+        if not isinstance(text, str) or not re.fullmatch(
+            r"skills/[a-z0-9_-]+/(SKILL\.md|references/[a-zA-Z0-9_-]+\.md)", key
+        ):
+            continue
+        relative = Path(SESSION_INTERNAL_DIR) / "skills" / digest / Path(key).relative_to("skills")
+        path = workspace / relative
+        try:
+            if path.resolve() != workspace.resolve() / relative:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                with path.open("x", encoding="utf-8") as stream:
+                    stream.write(text)
+            if path.is_file() and path.read_text(encoding="utf-8") == text:
+                paths[key] = relative.as_posix()
+        except (OSError, UnicodeError, RuntimeError):
+            continue
+    return paths
+
+
+def equipped_skill_context(
+    db: Session, references: list[AssetReference], *, workspace: Path,
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for reference in references:
         asset = db.get(Asset, reference.target_asset_id)
@@ -1470,7 +1552,16 @@ def equipped_skill_context(db: Session, references: list[AssetReference]) -> lis
             continue
         version = db.get(AssetVersion, reference.target_asset_version_id or asset.latest_version_id or "")
         artifact = db.get(Artifact, version.artifact_id) if version is not None else None
-        content = read_skill_asset_content(artifact) if artifact is not None else {}
+        payload = read_skill_asset_content(artifact)
+        wrapped = payload.get("schema_version") == "asset_version.v1"
+        content = dict(payload["content"]) if wrapped and isinstance(payload.get("content"), dict) else payload
+        paths = materialize_skill_files(workspace, version.digest, payload.get("bundled_files")) if version else {}
+        declared_path = content.get("skill_path")
+        references_list = content.get("reference_paths")
+        if isinstance(declared_path, str):
+            content["skill_path"] = paths.get(declared_path)
+        if isinstance(references_list, list):
+            content["reference_paths"] = [paths[key] for key in references_list if isinstance(key, str) and key in paths]
         items.append(
             {
                 "reference_id": reference.id,
@@ -1481,9 +1572,10 @@ def equipped_skill_context(db: Session, references: list[AssetReference]) -> lis
                 "relation_type": reference.relation_type,
                 "artifact_id": artifact.id if artifact is not None else None,
                 "artifact_path": str(artifact_primary_path(artifact)) if artifact is not None else None,
-                "skill_path": content.get("skill_path") if isinstance(content.get("skill_path"), str) else None,
+                "skill_path": content.get("skill_path"),
+                "delivery": ("workspace" if content.get("skill_path") else "unavailable") if declared_path else "inline",
                 "reference_paths": content.get("reference_paths") if isinstance(content.get("reference_paths"), list) else [],
-                "runner_guidance": content.get("runner_guidance") if isinstance(content.get("runner_guidance"), list) else [],
+                "runner_guidance": content.get("runner_guidance") or content.get("instructions") or [],
                 "content": content,
             }
         )

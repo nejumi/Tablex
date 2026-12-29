@@ -513,7 +513,7 @@ def write_research_plan_contract_request_to_workspace_inbox(
             "作業を止めず、`.tablex/requests/research_plan/` の `commit_revision` で章粒度のplanを再commitしてください。"
         )
         action = (
-            "トップレベルは最大7件のchapter/phase/milestoneにまとめ、個別分析、モデル試行、診断、"
+            "トップレベルはchapter/phase/milestoneの粒度にまとめ、個別分析、モデル試行、診断、"
             "Notebookやレポート断片はsubtasks、completion_evidence、ExperimentRun、artifact linkへ移してください。"
         )
     else:
@@ -522,7 +522,7 @@ def write_research_plan_contract_request_to_workspace_inbox(
             "Do not stop the project; submit a chapter-level plan with `.tablex/requests/research_plan/` `commit_revision`."
         )
         action = (
-            "Keep at most 7 top-level chapter/phase/milestone nodes. Move individual analyses, model attempts, diagnostics, "
+            "Keep top-level nodes at chapter/phase/milestone granularity. Move individual analyses, model attempts, diagnostics, "
             "notebook/report sections, and detailed comparisons into subtasks, completion_evidence, ExperimentRuns, or artifact links."
         )
     lines = [

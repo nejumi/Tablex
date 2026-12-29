@@ -26,6 +26,7 @@ from tabular_harness.models.entities import (
     utc_now,
 )
 from tabular_harness.services.artifacts import artifact_primary_path, create_lineage_edge
+from tabular_harness.services.experiment_run_semantics import is_exploration
 from tabular_harness.services.locales import locale_is_japanese
 from tabular_harness.services.prediction_pipeline_contract import (
     leaderboard_ready_pipeline_artifact,
@@ -51,7 +52,6 @@ PLAN_BLOCK_STATUSES = {"done", "active", "pending", "blocked", "waiting", "skipp
 PLAN_TERMINAL_STATUSES = {"done", "skipped"}
 PLAN_CURRENT_STATUSES = {"active", "blocked", "waiting"}
 PLAN_TOP_LEVEL_GRANULARITIES = {"chapter", "phase", "milestone"}
-PLAN_MAX_TOP_LEVEL_BLOCKS = 7
 PLAN_TOO_FINE_GRANULARITIES = {
     "analysis",
     "check",
@@ -894,19 +894,8 @@ def validate_research_plan_document(
         project_id=project_id,
         document=document,
     ) if strict else None
-    if strict and len(blocks) > PLAN_MAX_TOP_LEVEL_BLOCKS:
-        issues.append(
-            research_plan_issue(
-                "top_level_plan_too_granular",
-                "/timeline_blocks",
-                f"The plan has {len(blocks)} top-level nodes; the main ResearchPlan allows at most {PLAN_MAX_TOP_LEVEL_BLOCKS}.",
-                "Keep the top-level plan chapter-like. Put individual analyses, model attempts, diagnostics, and report sections under subtasks, ExperimentRuns, notebooks, or reports.",
-            )
-        )
     seen_ids: set[str] = set()
     current_count = 0
-    first_open: tuple[int, str, str] | None = None
-    seen_pending: tuple[int, str, str] | None = None
     for index, block in enumerate(blocks):
         path = f"/timeline_blocks/{index}"
         block_id = research_plan_block_id(block, index)
@@ -985,26 +974,6 @@ def validate_research_plan_document(
             continue
         if status in PLAN_CURRENT_STATUSES:
             current_count += 1
-            if seen_pending is not None:
-                prior_index, prior_id, prior_status = seen_pending
-                issues.append(
-                    research_plan_issue(
-                        "active_after_pending_predecessor",
-                        f"{path}/status",
-                        f"Node `{block_id}` is {status}, but earlier node `{prior_id}` at position {prior_index + 1} is still {prior_status}.",
-                        "Revise the earlier node to done/skipped with evidence, or make that earlier node the current work.",
-                    )
-                )
-        if status in PLAN_TERMINAL_STATUSES and first_open is not None:
-            prior_index, prior_id, prior_status = first_open
-            issues.append(
-                research_plan_issue(
-                    "completed_after_open_predecessor",
-                    f"{path}/status",
-                    f"Node `{block_id}` is {status}, but earlier node `{prior_id}` at position {prior_index + 1} is still {prior_status}.",
-                    "Keep the visible timeline left-to-right: finish or explicitly skip earlier nodes before marking later nodes done.",
-                )
-            )
         if status in PLAN_TERMINAL_STATUSES:
             if (
                 strict
@@ -1094,10 +1063,6 @@ def validate_research_plan_document(
                             "Register or attach the artifact first, or leave the node pending/active until the evidence exists.",
                         )
                     )
-        elif first_open is None:
-            first_open = (index, block_id, status)
-        if status == "pending" and seen_pending is None:
-            seen_pending = (index, block_id, status)
     if current_count > 1:
         issues.append(
             research_plan_issue(
@@ -1523,7 +1488,7 @@ def research_plan_incomplete_pipeline_run_ids(
     for item in research_plan_evidence_items(block):
         for run_id in research_plan_evidence_run_ids(item):
             run = research_plan_experiment_run(db, project_id=project_id, run_id=run_id)
-            if run is None or run.status != "succeeded":
+            if run is None or run.status != "succeeded" or is_exploration(run):
                 continue
             if (
                 leaderboard_ready_pipeline_artifact(

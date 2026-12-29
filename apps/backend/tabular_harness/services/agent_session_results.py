@@ -43,10 +43,12 @@ from tabular_harness.services.artifacts import (
 from tabular_harness.services.deliverable_expectations import (
     create_project_solution_writeup_expectation,
     create_run_model_diagnostics_notebook_expectations,
+    reconcile_project_notebook_expectations,
 )
 from tabular_harness.services.experiment_evidence import register_experiment_evidence
 from tabular_harness.services.experiment_run_semantics import (
     experiment_run_requires_prediction_runtime,
+    is_exploration,
 )
 from tabular_harness.services.locales import locale_is_japanese
 from tabular_harness.services.metric_preferences import (
@@ -56,6 +58,7 @@ from tabular_harness.services.metric_preferences import (
 from tabular_harness.services.prediction_pipeline_contract import (
     leaderboard_ready_pipeline_artifact,
 )
+from tabular_harness.services.research_history import refresh_research_history
 from tabular_harness.services.research_plans import (
     PLAN_CURRENT_STATUSES,
     attach_research_plan_artifact,
@@ -220,6 +223,43 @@ def model_diagnostics_notebook_request_path(workspace: Path) -> Path:
     return latest_inbox_entry_path(workspace, entry_type="model_diagnostics_notebook_request", kind="request")
 
 
+def attach_missing_evidence(
+    db: Session,
+    *,
+    store: LocalArtifactStore,
+    project: Project,
+    session: AgentSession,
+    body: dict[str, Any],
+) -> ExperimentRun:
+    """Repair a rejected evidence envelope without replacing metrics or creating a trial."""
+    run_id = body.get("run_id")
+    evidence = body.get("experiment_evidence")
+    if not isinstance(run_id, str) or not isinstance(evidence, dict):
+        raise ValueError("attach_evidence requires run_id and experiment_evidence")
+    run = db.get(ExperimentRun, run_id)
+    if run is None or run.project_id != project.id or session.project_id != project.id:
+        raise ValueError("Run does not belong to this project")
+    params = loads_json(run.params_json, {})
+    if params.get("agent_session_id") != session.id:
+        raise ValueError("Run does not belong to this session")
+    if params.get("experiment_evidence_status") not in {"missing", "invalid"} or params.get(
+        "experiment_evidence_artifact_id"
+    ):
+        raise ValueError("Registered evidence is immutable")
+    parent_id = evidence.get("parent_run_id")
+    if isinstance(parent_id, str) and parent_id.strip():
+        parent = db.get(ExperimentRun, parent_id.strip())
+        if (parent is None or parent.project_id != project.id or parent.started_at is None
+                or run.started_at is None or parent.started_at >= run.started_at):
+            raise ValueError("An evidence repair may link only an earlier parent in this project")
+    artifact = register_experiment_evidence(db, store=store, project=project, run=run, payload=evidence)
+    attach_experiment_artifact_to_current_plan_node(
+        db, project=project, source_artifact_id=artifact.id, run=run,
+        node_id=params.get("research_plan_node_id"), allow_current_fallback=False,
+    )
+    return run
+
+
 def process_experiment_result_requests(
     db: Session,
     *,
@@ -253,9 +293,34 @@ def process_experiment_result_requests(
                 )
             request_id = str(payload.get("request_id") or path.stem)
             operation = str(payload.get("operation") or "register_runs").strip()
+            body = payload.get("payload", payload)
+            if not isinstance(body, dict):
+                raise ValueError("Experiment payload must be an object")
+            if operation == "attach_evidence":
+                with db.begin_nested():
+                    repaired = attach_missing_evidence(
+                        db, store=store, project=project, session=session, body=body,
+                    )
+                ack = {
+                    "schema_version": EXPERIMENT_ACK_SCHEMA_VERSION,
+                    "request_id": request_id,
+                    "request_hash": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+                    "processed_at": utc_now().isoformat(),
+                    "operation": operation,
+                    "status": "succeeded",
+                    "result": {"updated_run": experiment_run_ack_item(repaired), "registered_count": 0},
+                }
+                refresh_research_history(db, project.id, workspace)
+                write_experiment_result_ack(ack_path, ack)
+                if append_event is not None:
+                    append_event(
+                        db, session, source="tablex_sidecar", event_type="experiment_evidence_attached",
+                        role="harness", title="Experiment evidence attached", content=repaired.id,
+                        payload=ack, update_heartbeat=False,
+                    )
+                continue
             if operation != "register_runs":
                 raise ValueError(f"Unsupported experiment result operation: {operation}")
-            body = payload.get("payload") if isinstance(payload.get("payload"), dict) else payload
             specs = run_specs_from_experiment_request(body, request_id=request_id)
             with db.begin_nested():
                 runs = register_experiment_run_specs(
@@ -268,6 +333,7 @@ def process_experiment_result_requests(
                     source_request_id=request_id,
                 )
             created_runs.extend(runs)
+            refresh_research_history(db, project.id, workspace)
             chat_artifact = register_experiment_registration_chat_turn(
                 db,
                 store=store,
@@ -298,11 +364,13 @@ def process_experiment_result_requests(
                     diagnostics_status=model_diagnostics_artifacts,
                 )
             model_diagnostics_notebook = experiment_model_diagnostics_notebook_status(db, project=project, runs=runs)
-            create_project_solution_writeup_expectation(
-                db,
-                project=project,
-                created_from=f"register_runs:{request_id}",
-            )
+            if any(not is_exploration(run) for run in runs):
+                reconcile_project_notebook_expectations(db, project_id=project.id)
+                create_project_solution_writeup_expectation(
+                    db,
+                    project=project,
+                    created_from=f"register_runs:{request_id}",
+                )
             if model_diagnostics_notebook["status"] != "ready":
                 create_run_model_diagnostics_notebook_expectations(
                     db,
@@ -318,7 +386,8 @@ def process_experiment_result_requests(
                 )
             skipped_duplicates = skipped_duplicate_run_specs_for_ack(
                 db,
-                project_id=project.id,
+                project=project,
+                session=session,
                 specs=specs,
                 created_runs=runs,
             )
@@ -758,6 +827,7 @@ def experiment_run_ack_item(run: ExperimentRun) -> dict[str, Any]:
         "experiment_evidence_status": params.get("experiment_evidence_status", "missing"),
         "experiment_evidence_artifact_id": params.get("experiment_evidence_artifact_id"),
         "experiment_evidence_error": params.get("experiment_evidence_error"),
+        "run_stage": params.get("run_stage", "candidate"),
         "parent_run_id": params.get("parent_run_id"),
     }
 
@@ -877,7 +947,7 @@ def experiment_model_diagnostics_artifact_status(
     partial = [item for item in run_statuses if item["status"] == "partial"]
     registered = [item for item in run_statuses if item["status"] == "registered"]
     ready = [item for item in run_statuses if item["status"] == "ready"]
-    if run_statuses and len(ready) == len(run_statuses):
+    if len(ready) == len(run_statuses):
         status = "ready"
     elif run_statuses and len(ready) + len(registered) == len(run_statuses):
         status = "registered"
@@ -1070,7 +1140,7 @@ def experiment_result_visible_surfaces(
         add_text_value(dataset_snapshot_ids, run.dataset_snapshot_id)
         add_text_value(evaluation_spec_ids, run.evaluation_spec_id)
         add_text_value(split_manifest_ids, run.split_manifest_id)
-    leaderboard_run_ids = [run.id for run in runs]
+    leaderboard_run_ids = [run.id for run in runs if not is_exploration(run)]
     surfaces: dict[str, Any] = {
         "research_plan": {
             "target_tab": "Home",
@@ -1143,6 +1213,9 @@ def run_specs_from_experiment_request(payload: dict[str, Any], *, request_id: st
         metrics = normalize_metrics(item.get("metrics") if isinstance(item.get("metrics"), dict) else item)
         primary_metric_name, primary_metric_value = primary_metric_from_payload(item, metrics)
         source_key = str(item.get("source_key") or f"{request_id}:{model_id}:{index}")
+        stage = item.get("run_stage", "candidate")
+        if stage not in ("exploration", "candidate"):
+            raise ValueError(f"payload.runs/{index}/run_stage must be exploration or candidate")
         summary_value = item.get("model_description")
         if not isinstance(summary_value, str) or not summary_value.strip():
             raise ValueError(f"payload.runs/{index}/model_description is required")
@@ -1158,6 +1231,7 @@ def run_specs_from_experiment_request(payload: dict[str, Any], *, request_id: st
                 metrics={**metrics, "primary_metric_name": primary_metric_name, "primary_metric_value": primary_metric_value},
                 params={
                     "source": "experiment_result_request",
+                    "run_stage": stage,
                     "request_id": request_id,
                     "source_key": source_key,
                     "model_label": optional_text_field(item, "model_label") or optional_text_field(item, "display_name"),
@@ -1345,13 +1419,7 @@ def register_experiment_run_specs(
         )
         if experiment_run_exists(db, project_id=project.id, source_key=spec.source_key):
             continue
-        result_signature = experiment_result_signature(
-            spec.metrics,
-            model_id=spec.model_id,
-            model_description=spec.summary,
-            features_used=spec.params.get("features_used"),
-            feature_summary=spec.params.get("feature_summary"),
-        )
+        result_signature = run_spec_result_signature(spec, context)
         if experiment_run_with_signature_exists(db, project_id=project.id, result_signature=result_signature):
             continue
         declared_research_plan_node_id = spec.research_plan_node_id
@@ -1753,7 +1821,7 @@ def experiment_run_for_signature(db: Session, *, project_id: str, result_signatu
             experiment_result_signature(
                 metrics,
                 model_id=experiment_model_id_from_params(params),
-                **experiment_signature_context_from_params(params),
+                **experiment_signature_context_from_params(params, run=run),
             )
             == result_signature
         ):
@@ -1761,10 +1829,23 @@ def experiment_run_for_signature(db: Session, *, project_id: str, result_signatu
     return None
 
 
+def run_spec_result_signature(spec: RunSpec, context: RunSpecContext) -> str:
+    params = {
+        **spec.params,
+        "dataset_snapshot_id": context.dataset_snapshot_id,
+        "evaluation_spec_id": context.evaluation_spec_id,
+        "split_manifest_id": context.split_manifest_id,
+    }
+    return experiment_result_signature(
+        spec.metrics, model_id=spec.model_id, **experiment_signature_context_from_params(params),
+    )
+
+
 def skipped_duplicate_run_specs_for_ack(
     db: Session,
     *,
-    project_id: str,
+    project: Project,
+    session: AgentSession,
     specs: list[RunSpec],
     created_runs: list[ExperimentRun],
 ) -> list[dict[str, Any]]:
@@ -1777,13 +1858,9 @@ def skipped_duplicate_run_specs_for_ack(
     for spec in specs:
         if spec.source_key in created_source_keys:
             continue
-        result_signature = experiment_result_signature(
-            spec.metrics,
-            model_id=spec.model_id,
-            model_description=spec.summary,
-            features_used=spec.params.get("features_used"),
-            feature_summary=spec.params.get("feature_summary"),
-        )
+        context = resolve_run_spec_context(db, project=project, session=session, spec=spec, source_artifact=None)
+        result_signature = run_spec_result_signature(spec, context)
+        project_id = project.id
         source_key_run = experiment_run_for_source_key(db, project_id=project_id, source_key=spec.source_key)
         signature_run = experiment_run_for_signature(db, project_id=project_id, result_signature=result_signature)
         existing_run = source_key_run or signature_run
@@ -1809,11 +1886,10 @@ def experiment_result_signature(
     model_description: Any = None,
     features_used: Any = None,
     feature_summary: Any = None,
+    identity: dict[str, Any] | None = None,
 ) -> str:
-    # Labels and prose can differ between the structured workspace result and a
-    # later explicit registration request. They describe a result; they do not
-    # make an otherwise identical result a new leaderboard experiment.
-    del model_id, model_description, feature_summary
+    # Prose can change on a retry. Model, training configuration and split cannot.
+    del model_description, feature_summary
     primary_metric_name = str(metrics.get("primary_metric_name") or "").strip().casefold()
     numeric_metrics = {
         key: round(float(value), 12)
@@ -1828,13 +1904,18 @@ def experiment_result_signature(
     payload = {
         "primary_metric_name": primary_metric_name,
         "numeric_metrics": numeric_metrics,
+        "model_id": model_id,
+        "identity": identity or {},
         "features_used": normalized_features,
     }
     return "metrics:" + hashlib.sha256(dumps_json(payload).encode("utf-8")).hexdigest()
 
 
-def experiment_signature_context_from_params(params: dict[str, Any]) -> dict[str, Any]:
-    raw = params.get("raw") if isinstance(params.get("raw"), dict) else {}
+def experiment_signature_context_from_params(
+    params: dict[str, Any], *, run: ExperimentRun | None = None,
+) -> dict[str, Any]:
+    source = params.get("raw")
+    raw = source if isinstance(source, dict) else {}
     features_used = params.get("features_used")
     if not isinstance(features_used, list):
         features_used = raw.get("features_used") if isinstance(raw.get("features_used"), list) else []
@@ -1844,10 +1925,28 @@ def experiment_signature_context_from_params(params: dict[str, Any]) -> dict[str
     feature_summary = params.get("feature_summary")
     if not isinstance(feature_summary, str):
         feature_summary = raw.get("feature_summary") if isinstance(raw.get("feature_summary"), str) else ""
+    identity = {
+        key: params.get(key, raw.get(key))
+        for key in (
+            "dataset_snapshot_id", "evaluation_spec_id", "split_manifest_id",
+            "seed", "random_state", "params", "hyperparameters", "model_params", "code_hash",
+        )
+    }
+    if run is not None:
+        identity.update(
+            dataset_snapshot_id=run.dataset_snapshot_id,
+            evaluation_spec_id=run.evaluation_spec_id,
+            split_manifest_id=run.split_manifest_id,
+        )
+    identity["run_stage"] = params.get("run_stage", "candidate")
+    evidence = raw.get("experiment_evidence")
+    if isinstance(evidence, dict):
+        identity["artifacts"] = evidence.get("artifacts")
     return {
         "model_description": model_description,
         "features_used": features_used,
         "feature_summary": feature_summary,
+        "identity": identity,
     }
 
 
@@ -2113,6 +2212,7 @@ def register_experiment_registration_chat_turn(
     source_artifact: Artifact | None,
     source_request_id: str | None,
 ) -> Artifact | None:
+    runs = [run for run in runs if not is_exploration(run)]
     if not runs:
         return None
     key = source_artifact.id if source_artifact is not None else source_request_id or hashlib.sha1(
@@ -2380,7 +2480,7 @@ def experiment_registration_notification_fingerprint(
             result_signature = experiment_result_signature(
                 metrics,
                 model_id=experiment_model_id_from_params(params),
-                **experiment_signature_context_from_params(params),
+                **experiment_signature_context_from_params(params, run=run),
             )
         run_keys.append(result_signature or run.id)
     payload = {
@@ -2407,7 +2507,7 @@ def experiment_registration_result_set_fingerprint(runs: list[ExperimentRun]) ->
             result_signature = experiment_result_signature(
                 metrics,
                 model_id=experiment_model_id_from_params(params),
-                **experiment_signature_context_from_params(params),
+                **experiment_signature_context_from_params(params, run=run),
             )
         run_keys.append(result_signature or run.id)
     payload = {

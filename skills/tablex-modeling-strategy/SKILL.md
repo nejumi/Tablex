@@ -12,34 +12,38 @@ Use this skill when a Tablex project moves from data understanding into evaluati
 Codex chooses the modeling path from project evidence. This skill provides craft knowledge and tradeoffs; it must not be treated as a checklist, model-family gate, or fixed execution order.
 
 - Start from the task, row/entity/time semantics, EvaluationSpec, SplitManifest, leakage review, and prediction-time availability.
-- When repeated entity or entity-item histories exist, read `skills/tablex-onodera-deep-dive/SKILL.md` before finalizing feature families.
+- When repeated entity or entity-item histories exist, use the equipped `tablex_onodera_deep_dive` skill path in `.tablex/context.json` if inspecting individual histories could change your feature design.
 - Keep simple sanity floors visible. Do not mistake a sanity floor for the final modeling strategy when the evidence supports richer features.
 - Compare models only under the same evaluation contract. If the evaluation contract is missing or provisional, make that explicit before optimizing.
 - Register important runs, diagnostics, notebooks, reports, and prediction pipelines as artifacts. Do not leave modeling results only in terminal output.
 - Treat serious modeling work as competition-winner-quality analysis rather than a baseline submission: explain the data-generating process, domain hypotheses, feature families, validation strategy, ablations, and why the chosen model should generalize.
 
-## Winner-Quality Modeling Standard
+## Discover a signal from project evidence
 
-For a project-best candidate, aim for the level of reasoning expected in a strong Kaggle winner solution write-up. This is a quality bar, not a fixed recipe.
+Choose the next experiment from an observation that your current explanation cannot account for. A useful starting point is a pair of records that look similar to the current model but have different histories or out-of-fold errors. Use only development data permitted by the evaluation contract.
 
-- Start from domain mechanics: what real-world process creates each table, row, timestamp, missing value, categorical code, text field, or repeated entity?
-- Turn domain ideas into feature hypotheses before modeling: recency, frequency, severity, trend, volatility, saturation, consistency, delinquency/default history, utilization, capacity, exposure, peer/group context, and interaction effects where they match the task.
-- Make relational feature engineering deliberate. For each supporting table, explain the entity grain, join key, prediction-time availability, useful time windows, aggregation choices, and leakage risks.
-- Compare feature families, not only model families. Show what application-only, each relational table, time-windowed aggregates, missingness indicators, categorical handling, text features, and interaction features add or fail to add.
-- Use ablations or fold-safe deltas for important claims. Do not claim a feature family matters just because it appears in feature importance.
-- Treat hyperparameter tuning, seed averaging, blending, stacking, calibration, and thresholding as modeling hypotheses tied to validation behavior, not cosmetic additions.
-- Register enough evidence that another analyst can tell what was tried, why it was tried, what changed, and what the remaining uncertainty is.
+- Trace each record back to the process that produced it. What could have happened without leaving a record? What information would actually have arrived by the decision time? Resolve competing meanings of a field against the dictionary, raw trajectories and constraints implied by other tables.
+- Form a mechanism and a competing explanation. Predict an observable difference between them before fitting. Design a cheap control that would still work if your preferred explanation were false. Derive the unit of aggregation, comparison group and time scale from the evidence.
+- Before merging, predict how many rows and how much of each conserved quantity should survive at each grain. Investigate discrepancies on raw records. Separate missing observations from absence of opportunity. Fit any learned transformations inside the training split.
+- Compare the smallest meaningful change on matched held-out rows. Inspect which predictions improved and which deteriorated. Check whether a simpler proxy, a collection artifact or a changed population explains the gain. Record uncertainty, including repeated selection on the same folds.
+- Follow surprising results back to the data. Revise the plan when the evidence changes the question. Retain rejected ideas with the condition that would justify revisiting them. Choose whether to invest in a new representation, a different estimator, or combining complementary errors based on the remaining evidence.
 
-## Feature Engineering Depth
+For an autonomous evaluation, derive hypotheses independently within the permitted resources. Document the origin of each material idea and its evidence. Treat examples from other tasks as untested analogies. Leave selection of the final prediction to the research session using only its development evidence.
 
-Strong tabular modeling usually needs more than "join aggregates and run boosting." Choose depth according to data semantics:
+## Transfer a technique from another project
 
-- Multi-table history: counts, sums, means, extrema, quantiles, ratios, recency, first/last values, slopes, deltas, recent-vs-lifetime contrasts, event rates, missing-history flags, and table coverage indicators.
-- Credit/risk style data: overdue behavior, utilization ratios, payment-to-balance ratios, approved-vs-requested amounts, bureau activity recency, prior application outcomes, contract type interactions, income-normalized amounts, annuity burdens, and stability proxies.
-- Entity and group context: customer/company/group-level statistics, within-group ranks, peer baselines, target-safe encodings only inside folds, and unseen-category behavior.
-- Time-aware data: rolling windows, horizon-specific features, lag features, known-future covariates, time-split diagnostics, drift checks, and leakage audits for post-event fields.
-- Missingness: missingness as signal, structural missingness, "not applicable" vs unknown, missing count/rate features, and table-level coverage flags.
-- Text/categorical/mixed data: controlled text ablations, high-cardinality encoders fitted inside folds, rare-category handling, domain-derived grouping, and leakage-sensitive masking.
+Use the permitted solution_library in .tablex/context.json when available. Search first for the structure that makes the problem difficult. A repeated choice among alternatives, delayed outcomes and sparse observations may call for different analogues even in one dataset. Check the author’s account and the domain definition separately. Record which part is documented, which is your interpretation and which remains untested.
+
+Choose a line of inquiry by the decision it could change. Compare the evidence for competing explanations, how sharply the available data can separate them and what a discriminating experiment costs. Use the examples below only when the stated evidence applies.
+
+- If a promising signal disappears across time or entities, determine whether the definition, exposure or measurement changed. Replay what would have been available at each prediction time before engineering more signals.
+- If similar predictions conceal different histories, compare raw trajectories and controlled representations at competing grains. Preserve the denominator and inspect the affected subset alongside overall performance.
+- If independent observations constrain the same latent quantity, check whether those constraints actually identify it. Test a reconstruction against a separate observation and a simpler proxy. Ambiguity or lack of independent validation can justify skipping reconstruction entirely.
+- If the useful information is already represented and errors remain complementary, test whether a different estimator or combination improves matched predictions. If uncertainty dominates, better validation can be more informative than another model.
+
+Record why the chosen experiment won out, what would falsify it and what would make a deferred alternative worth reopening. A failed investigation can shift priority to an entirely different question. No technique or minimum number of experiments earns credit by itself.
+
+For a transfer that fails, distinguish an invalid analogy, a broken implementation and insufficient evidence. Inspect raw examples where the effect should have been strongest. Use the outcome to choose the next question. Preserve a concise record in hypothesis.origin, hypothesis.alternative, learning.remaining_uncertainty and decision.next_question, with the registered findings ID when applicable.
 
 ## Strategy Map
 

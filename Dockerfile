@@ -29,6 +29,8 @@ COPY apps/backend /app/apps/backend
 COPY alembic.ini /app/alembic.ini
 COPY alembic /app/alembic
 COPY schemas /app/schemas
+COPY skills /app/skills
+ENV TABLEX_BUILTIN_SKILLS_DIR=/app/skills
 COPY --from=codex-cli /usr/local/bin/node /usr/local/bin/node
 COPY --from=codex-cli /usr/local/lib/node_modules/@openai/codex /usr/local/lib/node_modules/@openai/codex
 RUN ln -s /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex \

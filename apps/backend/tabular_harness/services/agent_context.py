@@ -269,6 +269,7 @@ def evaluation_context(evaluation_spec: EvaluationSpec | None, split_manifest: S
         "evaluation_spec_id": evaluation_spec.id,
         "status": evaluation_spec.status,
         "split_type": evaluation_spec.split_type,
+        "split_params": loads_json(evaluation_spec.split_params_json, {}),
         "primary_metric": evaluation_spec.primary_metric,
         "secondary_metrics": loads_json(evaluation_spec.secondary_metrics_json, []),
         "excluded_columns": loads_json(evaluation_spec.excluded_columns_json, []),
