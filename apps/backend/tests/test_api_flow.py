@@ -4892,7 +4892,7 @@ def test_leaderboard_collapses_duplicate_metric_results_and_keeps_richer_row(tmp
             started_at=datetime(2026, 7, 9, 16, 15, tzinfo=timezone.utc),
             params_json=json.dumps(
                 {
-                    "model_id": "hc_lgbm_relational_aggregates_internal_cv_v1",
+                    "model_id": "lgbm_relational_aggregates_v1",
                     "model_description": "LightGBM using application features plus target-free relational aggregates",
                     "features_used": ["application", "bureau_aggregates"],
                     "feature_summary": "application fields plus bureau aggregates",
@@ -4977,7 +4977,6 @@ def test_leaderboard_collapses_duplicate_metric_results_and_keeps_richer_row(tmp
         assert expectation_kinds == {
             "data_understanding_notebook",
             "model_diagnostics_notebook",
-            "solution_writeup",
         }
         data_expectation = db.scalar(
             select(DeliverableExpectation).where(
@@ -4986,8 +4985,9 @@ def test_leaderboard_collapses_duplicate_metric_results_and_keeps_richer_row(tmp
             )
         )
         assert data_expectation is not None
-        assert data_expectation.status == "open"
-        assert loads_json(data_expectation.metadata_json, {})["reopened_reason"] == "missing_data_understanding_notebook"
+        assert data_expectation.status == "fulfilled"
+        stored = db.get(DeliverableExpectation, "deliv_legacy_shared_model_notebook")
+        assert stored is not None and stored.status == "fulfilled"
         exact_notebook = store_text_artifact(
             db,
             app.state.artifact_store,
@@ -14307,3 +14307,31 @@ def test_benchmark_relational_catalog_infers_shared_keys(tmp_path: Path) -> None
     assert context_payload_response.json()["relational_feature_scenario_diagnostics_context"]["artifact_id"] == (
         relational_diagnostics_output["relational_feature_scenario_diagnostics_artifact_id"]
     )
+
+
+def test_supervisor_recovers_session_model_and_leaderboard_reads_are_inert(tmp_path: Path, monkeypatch: Any) -> None:
+    from tabular_harness.services import agent_sessions
+
+    client = make_client(tmp_path, api_agent_session_supervisor_enabled=False)
+    state = cast(Any, client.app).state
+    project_id = client.post("/api/projects", json={"name": "Restored session"}).json()["id"]
+    base = f"/api/projects/{project_id}"
+    client.post(base + "/datasets/upload", files={"file": ("test.csv", b"x,y\n1,0\n2,1\n", "text/csv")}).raise_for_status()
+    with state.session_factory() as db:
+        before = db.query(DeliverableExpectation).filter_by(project_id=project_id).count()
+    for _ in range(2):
+        client.get(base + "/leaderboard").raise_for_status()
+    with state.session_factory() as db:
+        assert db.query(DeliverableExpectation).filter_by(project_id=project_id).count() == before
+    client.post(
+        base + "/autonomy/start",
+        json={"runner_mode": "codex_cli_if_available", "autonomy_mode": "full_auto", "agent_model": "chosen-model"},
+    ).raise_for_status()
+    launched: list[str | None] = []
+
+    def capture(*args: Any, **kwargs: Any) -> None:
+        launched.append(kwargs.get("agent_model"))
+
+    monkeypatch.setattr(agent_sessions, "start_main_agent_session_supervisor_thread", capture)
+    agent_sessions.start_active_main_session_supervisors(state.session_factory, state.artifact_store)
+    assert launched == ["chosen-model"]

@@ -20,6 +20,7 @@ from tabular_harness.services.artifacts import (
     next_artifact_version,
     register_artifact,
 )
+from tabular_harness.services.research_history import refresh_research_history
 from tabular_harness.services.research_plans import attach_research_plan_artifact
 
 SESSION_INTERNAL_DIR = ".tablex"
@@ -97,6 +98,7 @@ def process_research_tool_requests(
                 payload=payload,
                 register_research_chat_fn=register_research_chat_fn,
             )
+            refresh_research_history(db, project.id, workspace)
             ack = {
                 "schema_version": RESEARCH_ACK_SCHEMA_VERSION,
                 "request_id": request_id,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import defaultdict
 from pathlib import Path
@@ -12,6 +13,7 @@ from tabular_harness.core.json import dumps_json, loads_json
 from tabular_harness.models.entities import (
     Artifact,
     DatasetSnapshot,
+    EvaluationSpec,
     ExperimentRun,
     Project,
     SplitManifest,
@@ -32,7 +34,7 @@ from tabular_harness.services.baseline import (
     root_mean_squared_error,
 )
 from tabular_harness.services.metric_preferences import normalize_metric_name
-from tabular_harness.services.profiler import read_sql
+from tabular_harness.services.profiler import sql_literal
 
 EXPERIMENT_EVIDENCE_SCHEMA_VERSION = "experiment_evidence.v1"
 PREDICTION_REQUIRED_COLUMNS = {"row_index", "fold"}
@@ -76,6 +78,12 @@ def register_experiment_evidence(
             "parent_run_id": normalized.get("parent_run_id"),
             "prediction_evidence_artifact_id": prediction_artifact_id(normalized),
             "metric_replay_status": verification["metric_replay"]["status"],
+            "split_membership": "matched",
+            "split_manifest_id": run.split_manifest_id,
+            "evaluation_spec_id": run.evaluation_spec_id,
+            "dataset_snapshot_id": run.dataset_snapshot_id,
+            "verified_metric": verification["metric_replay"]["primary_metric"],
+            "verified_value": verification["metric_replay"].get("replayed_aggregate_value"),
             "prediction_coverage_status": verification["predictions"]["coverage_status"],
             "prediction_coverage_scope": verification["predictions"]["coverage_scope"],
             "hypothesis_verdict": normalized["learning"]["verdict"],
@@ -121,6 +129,7 @@ def register_experiment_evidence(
     params["experiment_evidence_status"] = (
         "verified" if verification["metric_replay"]["status"] == "passed" else "registered_unreplayed"
     )
+    params.pop("experiment_evidence_error", None)
     params["experiment_evidence_artifact_id"] = artifact.id
     params["parent_run_id"] = parent_run_id
     run.params_json = dumps_json(params)
@@ -244,15 +253,32 @@ def replay_prediction_evidence(
     if dataset_artifact is None or oof_artifact is None:
         raise ValueError("Dataset or prediction evidence artifact was not found")
     coverage_scope = payload["evaluation"]["coverage_scope"]
-    if coverage_scope == "split_manifest_validation" and split_artifact is None:
-        raise ValueError("SplitManifest artifact is required for validation prediction replay")
-    rows, expected_count, source_columns = load_prediction_rows(
-        dataset_path=artifact_primary_path(dataset_artifact),
-        oof_path=artifact_primary_path(oof_artifact),
-        target_column=project.target_column,
-        coverage_scope=coverage_scope,
-        split_path=artifact_primary_path(split_artifact) if split_artifact is not None else None,
-    )
+    spec = db.get(EvaluationSpec, run.evaluation_spec_id) if run.evaluation_spec_id else None
+    if (
+        run.project_id != project.id
+        or spec is None or spec.project_id != project.id or spec.dataset_snapshot_id != dataset.id
+        or split_manifest is None or split_manifest.project_id != project.id
+        or split_manifest.evaluation_spec_id != spec.id
+        or split_artifact is None or split_artifact.asset_type != "split_manifest"
+        or any(a.project_id != project.id for a in (dataset_artifact, split_artifact, oof_artifact))
+    ):
+        raise ValueError("SplitManifest must match the project, EvaluationSpec and DatasetSnapshot")
+    approved_folds = loads_json(spec.split_params_json, {}).get("n_folds")
+    if approved_folds is not None:
+        if coverage_scope != "full_labeled_dataset":
+            raise ValueError("Cross-validation requires full_labeled_dataset prediction evidence")
+        if loads_json(split_manifest.summary_json, {}).get("n_folds") != approved_folds:
+            raise ValueError("SplitManifest fold count differs from the approved design")
+    try:
+        rows, expected_count, source_columns = load_prediction_rows(
+            dataset_path=verified_primary_file(dataset_artifact),
+            oof_path=verified_primary_file(oof_artifact),
+            target_column=project.target_column,
+            coverage_scope=coverage_scope,
+            split_path=verified_primary_file(split_artifact),
+        )
+    except (duckdb.Error, OSError) as exc:
+        raise ValueError("Unable to read frozen prediction, dataset or SplitManifest files") from exc
     if not rows:
         raise ValueError("Prediction evidence artifact contains no matched labeled rows")
     row_indices = [int(row["row_index"]) for row in rows]
@@ -266,6 +292,8 @@ def replay_prediction_evidence(
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         grouped[str(row["fold"])].append(row)
+    if approved_folds is not None and set(grouped) != {str(index) for index in range(approved_folds)}:
+        raise ValueError("Prediction folds differ from the approved design")
     declared_folds = payload["evaluation"]["fold_values"]
     declared_fold_ids = {str(item["fold"]) for item in declared_folds}
     if declared_fold_ids != set(grouped):
@@ -284,6 +312,8 @@ def replay_prediction_evidence(
                 "fold_count": len(grouped),
                 "source_columns": source_columns,
                 "labels_read_from_frozen_dataset": True,
+                "split_membership": "matched",
+                "training_isolation": "not_attested",
             },
             "metric_replay": {
                 "status": "unsupported",
@@ -299,7 +329,7 @@ def replay_prediction_evidence(
     if run_value is not None:
         assert_metric_close("ExperimentRun", run_value, aggregate_value)
 
-    replayed_folds = [
+    replayed_folds: list[dict[str, Any]] = [
         {"fold": fold, "value": calculate_metric(metric_name, fold_rows), "row_count": len(fold_rows)}
         for fold, fold_rows in sorted(grouped.items())
     ]
@@ -321,8 +351,11 @@ def replay_prediction_evidence(
             "coverage_scope": coverage_scope,
             "unique_row_index": True,
             "fold_count": len(replayed_folds),
+            "prediction_digest": prediction_digest(rows, metric_name),
             "source_columns": source_columns,
             "labels_read_from_frozen_dataset": True,
+            "split_membership": "matched",
+            "training_isolation": "not_attested",
         },
         "metric_replay": {
             "status": "passed",
@@ -336,6 +369,51 @@ def replay_prediction_evidence(
     }
 
 
+def prediction_digest(rows: list[dict[str, Any]], metric: str) -> str:
+    """Fingerprint the values scored in frozen row order, independent of file format."""
+    digest = hashlib.sha256()
+    for row in rows:
+        if metric in REGRESSION_METRICS:
+            value: Any = numeric_prediction(row)
+        elif metric in {"roc_auc", "pr_auc", "log_loss"}:
+            value = required_score(row)
+        else:
+            value = row.get("prediction") if row.get("prediction") is not None else row.get("score")
+        digest.update(dumps_json([row["row_index"], row["fold"], value]).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def verified_primary_file(artifact: Artifact) -> Path:
+    """Bind replay to the registered manifest and bytes, including mutable workspace copies."""
+    path = artifact_primary_path(artifact)
+    manifest = loads_json((path.parent / "artifact_manifest.json").read_text(encoding="utf-8"), {})
+    if not isinstance(manifest, dict):
+        raise ValueError("Malformed artifact manifest")
+    manifest.pop("content_hash", None)
+    if hashlib.sha256(dumps_json(manifest).encode()).hexdigest() != artifact.content_hash:
+        raise ValueError("Artifact manifest differs from its registered content hash")
+    record = next((f for f in manifest["files"] if f["path"] == path.name), None)
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if record is None or record["sha256"] != digest.hexdigest():
+        raise ValueError("Artifact file differs from its registered content hash")
+    return path
+
+
+def replay_source(path: Path, *, preserve_ids: bool = False) -> str:
+    literal = sql_literal(str(path))
+    if path.suffix.lower() == ".parquet":
+        return f"read_parquet({literal})"
+    if path.suffix.lower() == ".csv":
+        # Never skip malformed rows, round fractional IDs, or coerce textual fold IDs.
+        options = ", all_varchar=true, header=true" if preserve_ids else ""
+        return f"read_csv_auto({literal}, sample_size=-1, ignore_errors=false{options})"
+    raise ValueError("Prediction, dataset and SplitManifest files must be CSV or Parquet")
+
+
 def load_prediction_rows(
     *,
     dataset_path: Path,
@@ -344,9 +422,16 @@ def load_prediction_rows(
     coverage_scope: str,
     split_path: Path | None,
 ) -> tuple[list[dict[str, Any]], int, list[str]]:
-    con = duckdb.connect(database=":memory:")
-    oof_relation = read_sql(oof_path)
-    dataset_relation = read_sql(dataset_path)
+    with duckdb.connect(database=":memory:") as con:
+        return _matched_rows(con, dataset_path, oof_path, target_column, coverage_scope, split_path)
+
+
+def _matched_rows(
+    con: duckdb.DuckDBPyConnection, dataset_path: Path, oof_path: Path,
+    target_column: str, coverage_scope: str, split_path: Path | None,
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    oof_relation = replay_source(oof_path, preserve_ids=True)
+    dataset_relation = replay_source(dataset_path)
     source_columns = [str(item[0]) for item in con.execute(f"SELECT * FROM {oof_relation} LIMIT 0").description]
     missing = sorted(PREDICTION_REQUIRED_COLUMNS - set(source_columns))
     if missing:
@@ -355,21 +440,49 @@ def load_prediction_rows(
         raise ValueError("Prediction evidence artifact must contain score or prediction")
     target_ident = quote_ident(target_column)
     dataset_with_index = f"(SELECT row_number() OVER () - 1 AS __row_index, * FROM {dataset_relation})"
-    if coverage_scope == "split_manifest_validation":
-        if split_path is None:
-            raise ValueError("SplitManifest artifact is required for validation prediction replay")
-        split_relation = read_sql(split_path)
-        expected_rows = (
-            f"(SELECT data.* FROM {dataset_with_index} AS data "
-            f"JOIN {split_relation} AS split ON data.__row_index = try_cast(split.row_index AS BIGINT) "
-            f"WHERE lower(cast(split.split AS VARCHAR)) = 'valid' AND data.{target_ident} IS NOT NULL)"
-        )
-    else:
-        expected_rows = f"(SELECT * FROM {dataset_with_index} WHERE {target_ident} IS NOT NULL)"
-    expected_count = int(con.execute(f"SELECT count(*) FROM {expected_rows}").fetchone()[0])
+    if split_path is None:
+        raise ValueError("SplitManifest artifact is required for prediction replay")
+    split_relation = replay_source(split_path, preserve_ids=True)
+    columns = {c[0] for c in con.execute(f"SELECT * FROM {split_relation} LIMIT 0").description}
+    validation_only = coverage_scope == "split_manifest_validation"
+    required = {"row_index", "split" if validation_only else "fold"}
+    if not required.issubset(columns):
+        raise ValueError(f"SplitManifest for {coverage_scope} requires {sorted(required)}")
+    if not validation_only and "split" in columns:
+        raise ValueError("Full OOF requires one held-out fold per row, not a train/valid SplitManifest")
+    role = "lower(cast(split AS VARCHAR))" if validation_only else "'valid'"
+    fold = "cast(fold AS VARCHAR)" if "fold" in columns else "'valid'"
+    con.execute(f"""
+        CREATE TEMP TABLE membership AS
+        SELECT CASE WHEN regexp_full_match(cast(row_index AS VARCHAR), '[0-9]+')
+                    THEN try_cast(row_index AS BIGINT) END AS idx,
+               {role} AS partition_name, {fold} AS expected_fold
+        FROM {split_relation}
+    """)
+    # An inner join alone can silently discard unknown keys or duplicate observations.
+    size = con.execute(f"SELECT count(*) FROM {dataset_relation}").fetchall()[0][0]
+    count, unique, bad, folds, train = con.execute("""
+        SELECT count(*), count(distinct idx),
+               count(*) FILTER (WHERE idx IS NULL OR idx >= ? OR partition_name IS NULL
+                   OR partition_name NOT IN ('train','valid','test')
+                   OR (partition_name='valid' AND coalesce(trim(expected_fold),'')='')),
+               count(distinct expected_fold) FILTER (WHERE partition_name='valid'),
+               count(*) FILTER (WHERE partition_name='train')
+        FROM membership
+    """, [size]).fetchall()[0]
+    if count != size or unique != size or bad:
+        raise ValueError("SplitManifest must assign every dataset row_index exactly once")
+    if (validation_only and (not train or not folds)) or (not validation_only and folds < 2):
+        raise ValueError("SplitManifest needs train and valid rows or at least two held-out folds")
+    expected_rows = (
+        f"(SELECT data.__row_index, data.{target_ident} AS label_value, m.expected_fold "
+        f"FROM {dataset_with_index} AS data JOIN membership m ON data.__row_index = m.idx "
+        f"WHERE m.partition_name = 'valid' AND data.{target_ident} IS NOT NULL)"
+    )
+    expected_count = int(con.execute(f"SELECT count(*) FROM {expected_rows}").fetchall()[0][0])
     if expected_count == 0:
         raise ValueError("Prediction evidence scope contains no labeled rows")
-    raw_oof_count = int(con.execute(f"SELECT count(*) FROM {oof_relation}").fetchone()[0])
+    raw_oof_count = int(con.execute(f"SELECT count(*) FROM {oof_relation}").fetchall()[0][0])
     score_expr = "try_cast(oof.score AS DOUBLE)" if "score" in source_columns else "NULL"
     prediction_expr = "cast(oof.prediction AS VARCHAR)" if "prediction" in source_columns else "NULL"
     target_copy_expr = "cast(oof.target AS VARCHAR)" if "target" in source_columns else "NULL"
@@ -377,13 +490,14 @@ def load_prediction_rows(
     SELECT
       try_cast(oof.row_index AS BIGINT) AS row_index,
       cast(oof.fold AS VARCHAR) AS fold,
-      data.{target_ident} AS frozen_target,
+      data.label_value AS frozen_target, data.expected_fold AS manifest_fold,
       {score_expr} AS score,
       {prediction_expr} AS prediction,
       {target_copy_expr} AS supplied_target
     FROM {oof_relation} AS oof
     JOIN {expected_rows} AS data
-      ON try_cast(oof.row_index AS BIGINT) = data.__row_index
+      ON regexp_full_match(cast(oof.row_index AS VARCHAR), '[0-9]+')
+      AND try_cast(oof.row_index AS BIGINT) = data.__row_index
     ORDER BY row_index
     """
     cursor = con.execute(query)
@@ -394,6 +508,8 @@ def load_prediction_rows(
     if any(row["row_index"] is None or not str(row["fold"] or "").strip() for row in rows):
         raise ValueError("Prediction evidence row_index and fold values must be non-null")
     for row in rows:
+        if row["fold"] != row["manifest_fold"]:
+            raise ValueError("Prediction fold does not match SplitManifest row membership")
         supplied = row.get("supplied_target")
         if supplied is not None and supplied != "" and str(supplied) != str(row["frozen_target"]):
             raise ValueError("Prediction evidence target does not match the frozen DatasetSnapshot label")

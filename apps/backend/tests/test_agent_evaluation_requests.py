@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
+import duckdb
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -12,18 +13,27 @@ from tabular_harness.core.json import loads_json
 from tabular_harness.main import create_app
 from tabular_harness.models.entities import (
     AgentSession,
+    Artifact,
     DatasetSnapshot,
     EvaluationCandidate,
     EvaluationSpec,
     ExperimentRun,
     Job,
     Project,
+    SplitManifest,
 )
 from tabular_harness.services.agent_requests.evaluation import (
     EVALUATION_ACK_SCHEMA_VERSION,
+    execute_propose_evaluation_request,
     process_evaluation_tool_requests,
+    split_parameters,
 )
-from tabular_harness.services.evaluation import approve_spec, promote_candidate_to_spec
+from tabular_harness.services.artifacts import artifact_primary_path
+from tabular_harness.services.evaluation import (
+    approve_spec,
+    generate_split_manifest,
+    promote_candidate_to_spec,
+)
 from tabular_harness.worker.jobs import create_default_worker
 
 
@@ -336,6 +346,8 @@ def test_agent_evaluation_generate_split_request_queues_job(tmp_path: Path) -> N
     assert duplicate_ack["result"]["reused"] is True
     output = run_worker_job(client, job_id)
     assert output["split_manifest_id"]
+    assert output["training_owner"] == "main_session"
+    assert output["created_job_ids"] == []
 
     (request_dir / "generate_split_after_completion.json").write_text(
         json.dumps(
@@ -445,11 +457,13 @@ def test_agent_evaluation_request_can_be_promoted_approved_and_split(
     split_manifest = split_manifest_response.json()
     assert split_manifest["evaluation_spec_id"] == spec_id
     assert split_manifest["summary"]["split_type"] == "stratified"
+    assert split_manifest["summary"]["train_fraction"] == 0.75
+    assert split_manifest["summary"]["seed"] == 20260709
     assert split_manifest["train_count"] > 0
     assert split_manifest["valid_count"] > 0
 
 
-def test_leaderboard_marks_runs_formal_or_provisional(tmp_path: Path) -> None:
+def test_leaderboard_requires_prediction_replay_even_with_approved_spec(tmp_path: Path) -> None:
     client = make_client(tmp_path)
     project_id, _dataset_id = upload_project_dataset(client)
     app = cast(Any, client.app)
@@ -505,5 +519,78 @@ def test_leaderboard_marks_runs_formal_or_provisional(tmp_path: Path) -> None:
     response = client.get(f"/api/projects/{project_id}/leaderboard")
     assert response.status_code == 200, response.text
     grades = {item["run_id"]: item["evaluation_grade"] for item in response.json()}
-    assert grades["run_formal"] == "formal"
+    assert grades["run_formal"] == "provisional"
     assert grades["run_provisional"] == "provisional"
+
+
+@pytest.mark.parametrize("kind", ["random", "stratified"])
+def test_full_auto_preserves_requested_folds_and_seed(tmp_path: Path, kind: str) -> None:
+    client = make_client(tmp_path)
+    project_id, dataset_id = upload_project_dataset(client)
+    app = cast(Any, client.app)
+    with app.state.session_factory() as db:
+        project = db.get(Project, project_id)
+        assert project is not None
+        project.autonomy_mode = "full_auto"
+        session = AgentSession(id="cv", project_id=project_id, goal_text="Test fold registration")
+        db.add(session)
+        db.flush()
+        params: dict[str, Any] = {"n_folds": 4, "seed": 937}
+        if kind == "stratified":
+            params["stratify_column"] = "target"
+        result = execute_propose_evaluation_request(
+            db, store=app.state.artifact_store, project=project, session=session, request_id="folds",
+            payload={
+                "dataset_snapshot_id": dataset_id,
+                "objective_metric": {"name": "roc_auc", "direction": "higher_is_better"},
+                "split_policy": {"kind": kind, "params": params},
+                "rationale": "Measure held-out predictions for every row.",
+            },
+        )
+        assert result["split_params"] == {"n_folds": 4, "seed": 937}
+        db.commit()
+    output = run_worker_job(client, result["split_job_id"])
+    assert output["created_job_ids"] == []
+    with app.state.session_factory() as db, duckdb.connect() as con:
+        split = db.get(SplitManifest, output["split_manifest_id"])
+        assert split is not None
+        summary = json.loads(split.summary_json)
+        assert summary["n_folds"] == 4 and summary["seed"] == 937
+        assert summary["validation_counts"] == [2] * 4
+        assert summary["counts_scope"] == "fold_0"
+        spec = db.get(EvaluationSpec, split.evaluation_spec_id)
+        assert spec is not None
+        assert json.loads(spec.split_params_json) == result["split_params"]
+
+        def assignments(manifest: SplitManifest) -> list[tuple[int, int]]:
+            artifact = db.get(Artifact, manifest.artifact_id)
+            assert artifact is not None
+            rows = con.read_parquet(str(artifact_primary_path(artifact)))
+            assert rows.columns == ["row_index", "fold"]
+            return rows.order("row_index").fetchall()
+
+        pairs = assignments(split)
+        assert [i for i, _ in pairs] == list(range(8))
+        assert sorted(f for _, f in pairs) == [0, 0, 1, 1, 2, 2, 3, 3]
+        if kind == "stratified":
+            for fold in range(4):
+                assert {idx % 2 for idx, f in pairs if f == fold} == {0, 1}
+        assert assignments(generate_split_manifest(db, store=app.state.artifact_store, spec=spec)) == pairs
+
+
+@pytest.mark.parametrize(
+    "kind,params",
+    [
+        ("time", {"n_folds": 5}),
+        ("group", {"n_folds": 5}),
+        ("random", {"n_folds": True}),
+        ("random", {"n_folds": 1}),
+        ("stratified", {"n_folds": 3, "n_splits": 5}),
+        ("stratified", {"n_folds": 5, "test_fraction": 0.2}),
+        ("random", {"seed": 1.1}),
+        ("random", {"test_fraction": 1.0}),
+    ],
+)
+def test_invalid_split_requests_cannot_silently_become_a_holdout(kind: str, params: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        split_parameters(kind, params)

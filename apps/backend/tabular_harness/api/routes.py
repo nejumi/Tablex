@@ -4,6 +4,7 @@ import asyncio
 import base64
 import csv
 import hashlib
+import importlib
 import io
 import json
 import logging
@@ -168,6 +169,7 @@ from tabular_harness.schemas import (
     UserSettingsUpdate,
     VisualizationSpecRead,
 )
+from tabular_harness.services import team
 from tabular_harness.services.adaptive_strategy import (
     build_adaptive_strategy_brief,
 )
@@ -264,13 +266,7 @@ from tabular_harness.services.benchmarks import (
 from tabular_harness.services.compute_execution import cancel_agent_compute_executions
 from tabular_harness.services.dataset_profile import profile_dataset_artifact
 from tabular_harness.services.decision_reporting import current_decision_report_payload
-from tabular_harness.services.deliverable_expectations import (
-    create_project_data_understanding_notebook_expectation,
-    create_project_solution_writeup_expectation,
-    create_run_model_diagnostics_notebook_expectations,
-    deliverable_expectations_for_run_ids,
-    reconcile_project_notebook_expectations,
-)
+from tabular_harness.services.deliverable_expectations import deliverable_expectations_for_run_ids
 from tabular_harness.services.evaluation import (
     approve_spec,
     candidate_to_dict,
@@ -279,6 +275,7 @@ from tabular_harness.services.evaluation import (
     spec_to_dict,
     write_spec_artifact,
 )
+from tabular_harness.services.experiment_run_semantics import is_exploration
 from tabular_harness.services.jobs import (
     TERMINAL_STATUSES,
     approve_job,
@@ -378,7 +375,7 @@ from tabular_harness.worker.jobs import create_default_worker
 
 router = APIRouter()
 LOGGER = logging.getLogger(__name__)
-INTERACTIVE_WORKER_JOB_TYPES = {"agent_chat_turn"}
+INTERACTIVE_WORKER_JOB_TYPES = {"agent_chat_turn", "team_review"}
 NOTEBOOK_NATIVE_MARIMO_ANCHOR = "notebook-native-marimo-top"
 LEGACY_NOTEBOOK_ANCHORS = {"notebook-preview-top"}
 NOTEBOOK_NAVIGATION_ANCHORS = {*LEGACY_NOTEBOOK_ANCHORS, NOTEBOOK_NATIVE_MARIMO_ANCHOR}
@@ -2441,7 +2438,7 @@ def quick_table_column_names(path: Path) -> list[str]:
             return [item.strip() for item in next(csv.reader([first_line]), []) if item.strip()]
         if suffix == ".parquet":
             try:
-                import pyarrow.parquet as pq  # type: ignore[import-not-found]
+                pq = importlib.import_module("pyarrow.parquet")
             except Exception:
                 return []
             return [str(name).strip() for name in pq.read_schema(path).names if str(name).strip()]
@@ -4500,6 +4497,43 @@ def plan_project_agent_task_endpoint(
         },
     )
     return job_to_dict(job)
+
+
+@router.get("/api/projects/{project_id}/team")
+def get_team(project_id: str, db: Annotated[Session, Depends(get_session)]) -> dict[str, Any]:
+    return team.feed(db, require_project(db, project_id))
+
+
+@router.put("/api/projects/{project_id}/team/consultations")
+def configure_team(
+    project_id: str,
+    payload: team.TeamSettings,
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+) -> dict[str, bool]:
+    project = require_project(db, project_id)
+    try:
+        team.configure(db, project, payload, request_actor_id(request))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    db.commit()
+    return {"enabled": payload.enabled}
+
+
+@router.post("/api/projects/{project_id}/team", status_code=202)
+def post_team(
+    project_id: str,
+    payload: team.TeamPost,
+    request: Request,
+    db: Annotated[Session, Depends(get_session)],
+) -> dict[str, str]:
+    project = require_project(db, project_id)
+    try:
+        job = team.enqueue(db, project, payload, request_actor_id(request))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    db.commit()
+    return {"id": job.id}
 
 
 @router.post("/api/projects/{project_id}/agent-chat", response_model=AgentChatRead)
@@ -8015,6 +8049,7 @@ def list_runs(
                 "model_version_id": run.model_version_id,
                 "model_id": params.get("model_id"),
                 "model_label": params.get("model_label"),
+                "run_stage": params.get("run_stage", "candidate"),
                 "features_used": params.get("features_used") if isinstance(params.get("features_used"), list) else [],
                 "runner_type": run.runner_type,
                 "status": run.status,
@@ -8158,7 +8193,7 @@ def leaderboard(
         select(ExperimentRun).where(ExperimentRun.project_id == project_id, ExperimentRun.status == "succeeded")
     ).all()
     notebook_index = build_project_notebook_index(db, project)
-    runs = unique_leaderboard_runs(db, runs, notebook_index=notebook_index)
+    runs = unique_leaderboard_runs(db, list(runs), notebook_index=notebook_index)
     metric_preference = latest_metric_preference(db, project_id)
     display_metric = metric_preference
     if display_metric is None:
@@ -8177,25 +8212,6 @@ def leaderboard(
     if display_metric is None:
         display_metric = str(BUILTIN_METRIC_OPTIONS[0]["name"])
     sorted_runs = sorted(runs, key=lambda run: leaderboard_sort_key_for_metric(run, display_metric))
-    create_project_data_understanding_notebook_expectation(
-        db,
-        project=project,
-        created_from="leaderboard_deliverable_reconciliation",
-        dataset_snapshot_id=project.primary_dataset_snapshot_id,
-    )
-    create_project_solution_writeup_expectation(
-        db,
-        project=project,
-        created_from="leaderboard_deliverable_reconciliation",
-    )
-    create_run_model_diagnostics_notebook_expectations(
-        db,
-        project=project,
-        runs=sorted_runs,
-        created_from="leaderboard_deliverable_reconciliation",
-    )
-    db.flush()
-    reconcile_project_notebook_expectations(db, project_id=project_id)
     deliverable_expectations_by_run = deliverable_expectations_for_run_ids(
         db,
         project_id=project_id,
@@ -8273,10 +8289,12 @@ def unique_leaderboard_runs(
     for run in runs:
         metrics = loads_json(run.metrics_json, {})
         params = loads_json(run.params_json, {})
+        if is_exploration(run):
+            continue
         signature = experiment_result_signature(
             metrics,
             model_id=experiment_model_id_from_params(params),
-            **experiment_signature_context_from_params(params),
+            **experiment_signature_context_from_params(params, run=run),
         )
         score = leaderboard_run_evidence_score(db, run, params=params, notebook_index=notebook_index)
         if signature not in selected_by_signature or score > scores_by_signature[signature]:
@@ -8392,17 +8410,7 @@ def superseding_prediction_pipeline_artifact_id(
 
 
 def leaderboard_evaluation_grade(db: Session, run: ExperimentRun) -> str:
-    if run.split_manifest_id is None or run.evaluation_spec_id is None:
-        return "provisional"
-    split = db.get(SplitManifest, run.split_manifest_id)
-    if split is None or split.project_id != run.project_id:
-        return "provisional"
-    if split.evaluation_spec_id != run.evaluation_spec_id:
-        return "provisional"
-    spec = db.get(EvaluationSpec, run.evaluation_spec_id)
-    if spec is None or spec.project_id != run.project_id or spec.status != "approved":
-        return "provisional"
-    return "formal"
+    return "formal" if leaderboard_evaluation_grade_reason(db, run) == "verified_prediction_replay" else "provisional"
 
 
 def leaderboard_evaluation_grade_reason(db: Session, run: ExperimentRun) -> str:
@@ -8420,7 +8428,38 @@ def leaderboard_evaluation_grade_reason(db: Session, run: ExperimentRun) -> str:
         return "evaluation_spec_not_found"
     if spec.status != "approved":
         return "evaluation_spec_not_approved"
-    return "approved_evaluation_spec_and_split_manifest"
+    if spec.dataset_snapshot_id != run.dataset_snapshot_id:
+        return "evaluation_dataset_mismatch"
+    params = loads_json(run.params_json, {})
+    evidence_id = params.get("experiment_evidence_artifact_id")
+    evidence = db.get(Artifact, evidence_id) if isinstance(evidence_id, str) else None
+    if (
+        evidence is None or evidence.project_id != run.project_id or evidence.asset_type != "experiment_evidence"
+        or params.get("experiment_evidence_status") != "verified"
+    ):
+        return "missing_verified_prediction_replay"
+    metadata = loads_json(evidence.metadata_json, {})
+    metrics = loads_json(run.metrics_json, {})
+    primary = normalize_metric_name(spec.primary_metric)
+    value = metrics.get("primary_metric_value")
+    replayed = metadata.get("verified_value")
+    if (
+        metadata.get("run_id") != run.id
+        or metadata.get("dataset_snapshot_id") != run.dataset_snapshot_id
+        or metadata.get("evaluation_spec_id") != run.evaluation_spec_id
+        or metadata.get("split_manifest_id") != run.split_manifest_id
+        or metadata.get("metric_replay_status") != "passed"
+        or metadata.get("split_membership") != "matched"
+        or metadata.get("prediction_coverage_status") != "complete"
+        or metadata.get("verified_metric") != primary
+        or normalize_metric_name(str(metrics.get("primary_metric_name") or "")) != primary
+        or not isinstance(value, int | float) or isinstance(value, bool)
+        or not isinstance(replayed, int | float) or isinstance(replayed, bool)
+        or not math.isclose(value, replayed, rel_tol=1e-8, abs_tol=1e-8)
+        or metrics.get(primary, value) != value
+    ):
+        return "prediction_replay_mismatch"
+    return "verified_prediction_replay"
 
 
 def leaderboard_model_diagnostics(db: Session, run: ExperimentRun) -> dict[str, Any]:

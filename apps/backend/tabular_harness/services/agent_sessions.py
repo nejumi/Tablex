@@ -73,7 +73,16 @@ from tabular_harness.services.agent_requests.data import (
     TASK_SPEC_SCHEMA_VERSION,
     data_acks_dir,
     data_requests_dir,
+)
+from tabular_harness.services.agent_requests.data import (
     process_data_tool_requests as process_data_tool_requests_impl,
+)
+from tabular_harness.services.agent_requests.deliverables import (
+    DELIVERABLE_ACK_SCHEMA_VERSION,
+    DELIVERABLE_REQUEST_SCHEMA_VERSION,
+)
+from tabular_harness.services.agent_requests.deliverables import (
+    process_deliverable_tool_requests as process_deliverable_tool_requests_impl,
 )
 from tabular_harness.services.agent_requests.evaluation import (
     EVALUATION_ACK_SCHEMA_VERSION,
@@ -84,13 +93,6 @@ from tabular_harness.services.agent_requests.evaluation import (
 )
 from tabular_harness.services.agent_requests.evaluation import (
     process_evaluation_tool_requests as process_evaluation_tool_requests_impl,
-)
-from tabular_harness.services.agent_requests.deliverables import (
-    DELIVERABLE_ACK_SCHEMA_VERSION,
-    DELIVERABLE_REQUEST_SCHEMA_VERSION,
-)
-from tabular_harness.services.agent_requests.deliverables import (
-    process_deliverable_tool_requests as process_deliverable_tool_requests_impl,
 )
 from tabular_harness.services.agent_requests.model_diagnostics import (
     MODEL_DIAGNOSTICS_ACK_SCHEMA_VERSION,
@@ -306,11 +308,15 @@ from tabular_harness.services.deliverable_expectations import (
     fulfill_run_model_diagnostics_notebook_expectations,
     maybe_write_open_deliverable_expectation_observation,
 )
-from tabular_harness.services.experiment_run_semantics import experiment_run_requires_prediction_runtime
+from tabular_harness.services.experiment_run_semantics import (
+    experiment_run_requires_prediction_runtime,
+)
 from tabular_harness.services.jobs import TERMINAL_STATUSES as TERMINAL_JOB_STATUSES
 from tabular_harness.services.jobs import mark_job_succeeded
 from tabular_harness.services.locales import locale_is_japanese
-from tabular_harness.services.prediction_pipeline_contract import leaderboard_ready_pipeline_artifact
+from tabular_harness.services.prediction_pipeline_contract import (
+    leaderboard_ready_pipeline_artifact,
+)
 from tabular_harness.services.research_plan_timeline import (
     research_plan_contract_validation_summary,
     research_plan_evidence_links,
@@ -327,6 +333,7 @@ from tabular_harness.services.research_plans import (
     research_plan_revision_document,
     research_plan_source_is_marimo_notebook,
 )
+from tabular_harness.services.runner_model import resolve_runner_model
 
 
 def append_codex_stream_lines_safely(
@@ -1087,6 +1094,22 @@ def start_main_agent_session_supervisor_thread(
     return thread
 
 
+def session_agent_model(db: Session, session: AgentSession, *, fallback: str | None) -> str | None:
+    """Recover a session's latest successful power-on choice, including an explicit reset."""
+    starts = db.scalars(
+        select(Job)
+        .where(Job.project_id == session.project_id, Job.job_type == "start_autonomous_loop", Job.status == "succeeded")
+        .order_by(Job.created_at.desc(), Job.id.desc())
+    )
+    for job in starts:
+        payload = loads_json(job.input_json, {})
+        recorded_session = payload.get("agent_session_id") or loads_json(job.output_json, {}).get("agent_session_id")
+        if recorded_session == session.id:
+            requested = payload.get("agent_model")
+            return requested.strip() if isinstance(requested, str) and requested.strip() else fallback
+    return fallback
+
+
 def start_active_main_session_supervisors(
     session_factory: sessionmaker[Session],
     store: LocalArtifactStore,
@@ -1098,7 +1121,7 @@ def start_active_main_session_supervisors(
     turn_start_silence_timeout_seconds: int = MAIN_AGENT_TURN_START_SILENCE_TIMEOUT_SECONDS,
     shutdown_event: threading.Event | None = None,
 ) -> list[threading.Thread]:
-    launch_specs: list[tuple[str, str]] = []
+    launch_specs: list[tuple[str, str, str | None]] = []
     with session_factory() as db:
         projects = list(
             db.scalars(
@@ -1151,16 +1174,16 @@ def start_active_main_session_supervisors(
                         content="Tablex found a stored Codex PID that is no longer alive and will continue the work.",
                         payload={"previous_pid": previous_pid, "process_alive": False},
                     )
-            launch_specs.append((project.id, session.id))
+            launch_specs.append((project.id, session.id, session_agent_model(db, session, fallback=agent_model)))
         db.commit()
     threads: list[threading.Thread] = []
-    for project_id, session_id in launch_specs:
+    for project_id, session_id, requested_model in launch_specs:
         thread = start_main_agent_session_supervisor_thread(
             session_factory,
             store,
             project_id=project_id,
             session_id=session_id,
-            agent_model=agent_model,
+            agent_model=requested_model,
             lease_owner_id=lease_owner_id,
             supervisor_runner=supervisor_runner,
             turn_timeout_seconds=turn_timeout_seconds,
@@ -1515,6 +1538,8 @@ def run_codex_cli_turn_streaming(
                 db.commit()
         return 78
 
+    # Resolve at the worker, outside a database transaction, on both first launch and resume.
+    selection = resolve_runner_model(agent_model, runner_env)
     with session_factory() as db:
         session = db.get(AgentSession, session_id)
         if session is None:
@@ -1553,8 +1578,8 @@ def run_codex_cli_turn_streaming(
                 "--skip-git-repo-check",
                 "-",
         ]
-        if agent_model and agent_model not in {"codex-default", "default"}:
-            cmd[2:2] = ["--model", agent_model]
+        if selection.model:
+            cmd[2:2] = ["--model", selection.model]
         append_session_event(
             db,
             session,
@@ -1563,7 +1588,14 @@ def run_codex_cli_turn_streaming(
             role="harness",
             title="Starting Codex",
             content="Codex is starting from the current project workspace.",
-            payload={"command": " ".join(cmd[:-1] + ["-"]), "workspace": str(workspace)},
+            payload={
+                "command": " ".join(cmd[:-1] + ["-"]),
+                "workspace": str(workspace),
+                "requested_model": agent_model or "codex-default",
+                "model_selection": selection.source,
+                "resolved_model": selection.model,
+                "observed_model": None,  # The command proves intent, never provider-side routing.
+            },
         )
         db.commit()
 
@@ -1658,23 +1690,8 @@ def run_codex_cli_turn_streaming(
                     workspace=workspace,
                     allow_notebook_auto_registration=False,
                 )
-                if pause_main_session_after_completed_plan_safely(
-                    session_factory,
-                    store=store,
-                    project_id=project_id,
-                    session_id=session_id,
-                ):
-                    if process.poll() is None and not cancel_sent:
-                        process.terminate()
-                        append_process_cancelled_event(
-                            session_factory,
-                            session_id=session_id,
-                            reason="completed_plan_waiting_for_input",
-                        )
-                        cancel_sent = True
-                        terminated_at = time.monotonic()
-                    last_workspace_ingest = now
-                    continue
+                # A completed plan is a snapshot. Let the live turn finish its analysis
+                # and publish follow-ups. Only consider a plan pause between turns.
                 maybe_request_codex_progress_update_safely(
                     session_factory,
                     project_id=project_id,
@@ -1765,23 +1782,8 @@ def run_codex_cli_turn_streaming(
                     workspace=workspace,
                     allow_notebook_auto_registration=False,
                 )
-                if pause_main_session_after_completed_plan_safely(
-                    session_factory,
-                    store=store,
-                    project_id=project_id,
-                    session_id=session_id,
-                ):
-                    if process.poll() is None and not cancel_sent:
-                        process.terminate()
-                        append_process_cancelled_event(
-                            session_factory,
-                            session_id=session_id,
-                            reason="completed_plan_waiting_for_input",
-                        )
-                        cancel_sent = True
-                        terminated_at = time.monotonic()
-                    last_workspace_ingest = now
-                    continue
+                # A completed plan is a snapshot. Let the live turn finish its analysis
+                # and publish follow-ups. Only consider a plan pause between turns.
                 maybe_request_codex_progress_update_safely(
                     session_factory,
                     project_id=project_id,

@@ -131,7 +131,7 @@ Environment="PATH=$escaped_path"
 Environment="CODEX_HOME=$escaped_codex_auth_dir"
 Environment="HARNESS_DATA_DIR=$escaped_data_dir"
 Environment="TABLEX_CODEX_HOME=$escaped_tablex_codex_home"
-ExecStart="$escaped_worker" --interval 2 --worker-id host-codex-worker --no-agent-session-supervisor --job-type generate_user_avatar_candidates --job-type agent_chat_turn --job-type run_planned_agent_task_codex --job-type continue_autonomous_session
+ExecStart="$escaped_worker" --interval 2 --worker-id host-codex-worker --no-agent-session-supervisor --job-type generate_user_avatar_candidates --job-type agent_chat_turn --job-type team_review --job-type run_planned_agent_task_codex --job-type continue_autonomous_session
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
@@ -202,6 +202,7 @@ start_codex_worker() {
       --no-agent-session-supervisor \
       --job-type generate_user_avatar_candidates \
       --job-type agent_chat_turn \
+      --job-type team_review \
       --job-type run_planned_agent_task_codex \
       --job-type continue_autonomous_session \
       </dev/null >>"$WORKER_LOG_FILE" 2>&1 &

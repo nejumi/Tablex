@@ -5,13 +5,12 @@ This file is craft guidance for Codex, not a deterministic recipe. Pick the move
 ## Source Notes
 
 - Kaggle collections such as "EDA for tabular data: Advanced Techniques" and "Data Science for tabular data: Advanced Techniques" are useful index points for strong tabular EDA examples.
-- Public Home Credit notebooks such as "Home Credit Default Risk - Extensive EDA" and "Home Credit Default Risk Extensive EDA" show how a real multi-table credit-risk task benefits from table-by-table inspection, missingness review, target imbalance review, relationship-aware reasoning, and domain framing.
 - NVIDIA's Kaggle Grandmasters material emphasizes deep data storytelling, careful validation, train/test distribution checks, temporal target patterns, diverse baselines, and fast feedback loops.
 - marimo is a good Tablex notebook target because notebooks are Python files, reproducible, reactive, executable as scripts, exportable to HTML, and suitable for in-product viewing.
 
 ## Exploration Moves
 
-Use these as a menu. Choose deliberately and explain why.
+Start with a surprising observation in the available data. Explain what you expected, how the observation differs, and what further evidence could distinguish plausible causes. Choose only relevant moves below.
 
 ### Objective And Task Framing
 

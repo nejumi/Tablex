@@ -219,6 +219,9 @@ def execute_propose_evaluation_request(
     if not isinstance(params, dict):
         raise ValueError("payload.split_policy.params must be an object when provided")
     validate_split_policy_columns(split_kind, params, available_columns)
+    numeric_policy = split_parameters(split_kind, params)
+    if "n_folds" in numeric_policy and split_kind == "stratified":
+        require_existing_column(params, "stratify_column", available_columns)
     secondary_metrics = normalize_metric_list(payload.get("secondary_metrics"))
     excluded_columns = normalize_existing_columns(payload.get("excluded_columns"), available_columns, "payload.excluded_columns")
     name = optional_string(payload, "name") or f"Codex proposed {split_kind} evaluation"
@@ -231,6 +234,7 @@ def execute_propose_evaluation_request(
         name=name,
         scenario_id=optional_string(payload, "scenario_id") or f"codex_{request_id}",
         split_type=split_kind,
+        split_params_json=dumps_json(numeric_policy),
         primary_metric=primary_metric,
         secondary_metrics_json=dumps_json(secondary_metrics),
         time_column=optional_column(params, "time_column", available_columns),
@@ -305,6 +309,7 @@ def execute_propose_evaluation_request(
         "artifact_id": artifact.id,
         "dataset_snapshot_id": dataset.id,
         "split_type": split_kind,
+        "split_params": numeric_policy,
         "primary_metric": primary_metric,
         "status": candidate.status,
         "requires_approval": True,
@@ -351,7 +356,7 @@ def execute_propose_evaluation_request(
             db,
             job_type="build_split_manifest",
             project_id=project.id,
-            input_payload={"evaluation_spec_id": spec.id},
+            input_payload={"evaluation_spec_id": spec.id, "training_owner": "main_session"},
             policy={"execution": "queued_worker", "network": "disabled", "secret_access": "forbidden"},
             priority=70,
         )
@@ -417,7 +422,7 @@ def execute_generate_split_request(db: Session, *, project: Project, payload: di
         db,
         job_type="build_split_manifest",
         project_id=project.id,
-        input_payload={"evaluation_spec_id": spec.id},
+        input_payload={"evaluation_spec_id": spec.id, "training_owner": "main_session"},
         policy={"execution": "queued_worker", "network": "disabled", "secret_access": "forbidden"},
         priority=70,
     )
@@ -451,6 +456,33 @@ def profile_column_names(profile: dict[str, Any]) -> set[str]:
         if isinstance(item, dict) and isinstance(item.get("name"), str):
             names.add(item["name"])
     return names
+
+
+def split_parameters(kind: str, params: dict[str, Any]) -> dict[str, int | float]:
+    """Record executable numeric parameters separately from the agent's free-form rationale."""
+    result: dict[str, int | float] = {}
+    if "seed" in params:
+        seed = params["seed"]
+        if type(seed) is not int or not 0 <= seed <= 2**32 - 1:
+            raise ValueError("split_policy seed must be an unsigned 32-bit integer")
+        result["seed"] = seed
+    folds = [params[key] for key in ("n_folds", "n_splits") if key in params]
+    fractions = [key for key in ("train_fraction", "validation_fraction", "test_fraction") if key in params]
+    if folds:
+        if kind not in {"random", "stratified"}:
+            raise ValueError("n_folds currently requires a random or stratified split")
+        if any(type(n) is not int or n < 2 or n != folds[0] for n in folds):
+            raise ValueError("n_folds must be a single integer of at least two")
+        if fractions:
+            raise ValueError("Specify either n_folds or a holdout fraction")
+        result["n_folds"] = folds[0]
+    if fractions:
+        key = fractions[0]
+        value = params[key]
+        if len(fractions) != 1 or type(value) not in (float, int) or not 0 < value < 1:
+            raise ValueError("Expected one holdout or training fraction between zero and one")
+        result["train_fraction"] = value if key == "train_fraction" else 1 - value
+    return result
 
 
 def validate_split_policy_columns(split_kind: str, params: dict[str, Any], available_columns: set[str]) -> None:

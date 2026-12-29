@@ -1183,7 +1183,7 @@ export function LeaderboardTab({
                     : entry.primary_model_notebook?.artifact_id ?? null;
                 return [
                   <strong className="leaderboard-rank" key={`${entry.run_id}-rank`}>#{entry.rank}</strong>,
-                  <div className="leaderboard-model-cell" key={`${entry.run_id}-model`}>
+                  <div className="leaderboard-model-cell" id={"team-run-" + entry.run_id} key={`${entry.run_id}-model`}>
                     <strong>{leaderboardEntryModelLabel(entry)}</strong>
                     {entry.model_family ? <span className="badge muted">{entry.model_family.replace(/_/g, " ")}</span> : null}
                     {leaderboardEntryDescription(entry) ? <p>{leaderboardEntryDescription(entry)}</p> : null}

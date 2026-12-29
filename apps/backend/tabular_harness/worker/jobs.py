@@ -4140,7 +4140,13 @@ def build_split_manifest_handler(db: Session, job: Job, store: LocalArtifactStor
         raise ValueError("EvaluationSpec not found")
     split = generate_split_manifest(db, store=store, spec=spec)
     queued_training_ids: list[str] = []
-    if job.project_id:
+    # The legacy trainers consume a single split column. The research session
+    # trains and replays every held-out fold for a cross-validation manifest.
+    cross_validation = "n_folds" in loads_json(split.summary_json, {})
+    # An agent's split request asks for row membership. Let that agent choose
+    # the sanity floor and the substantive alternatives for this project.
+    session_owned = payload.get("training_owner") == "main_session"
+    if job.project_id and not cross_validation and not session_owned:
         common_policy = {
             "network": "disabled",
             "secret_access": "forbidden",
@@ -4188,6 +4194,7 @@ def build_split_manifest_handler(db: Session, job: Job, store: LocalArtifactStor
         queued_training_ids = [baseline_job.id, candidate_job.id]
     output = {
         "schema_version": "split_manifest_generation.v1",
+        "training_owner": "main_session" if session_owned else ("caller" if cross_validation else "worker"),
         "evaluation_spec_id": spec.id,
         "split_manifest_id": split.id,
         "artifact_ids": [split.artifact_id],
@@ -4198,7 +4205,10 @@ def build_split_manifest_handler(db: Session, job: Job, store: LocalArtifactStor
                 "display_name": "Evaluation Worker",
                 "status": "succeeded",
                 "headline": "SplitManifest generated",
-                "detail": "Created the stable train/validation split for downstream model runs.",
+                "detail": (
+                    "Created one held-out fold assignment per row for cross-validation."
+                    if cross_validation else "Created the stable train/validation split for downstream model runs."
+                ),
                 "job_id": job.id,
                 "target_tab": "Evaluation",
                 "target_anchor": "evaluation-spec",
@@ -4882,6 +4892,9 @@ def concrete_handlers() -> dict[str, JobHandler]:
     handlers["run_planned_agent_task_codex"] = run_planned_agent_task_codex_handler
     handlers["start_autonomous_loop"] = start_autonomous_loop_handler
     handlers["continue_autonomous_session"] = continue_autonomous_session_handler
+    from tabular_harness.services.team import team_review_handler
+
+    handlers["team_review"] = team_review_handler
     handlers["agent_chat_turn"] = agent_chat_turn_handler
     return handlers
 

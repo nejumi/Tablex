@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import sessionmaker
-from tabular_harness.api.routes import list_runs
+from sqlalchemy.orm import Session, sessionmaker
+from tabular_harness.api.routes import leaderboard_evaluation_grade, list_runs
 from tabular_harness.core.json import dumps_json, loads_json
 from tabular_harness.models.entities import (
     AgentSession,
@@ -21,6 +21,7 @@ from tabular_harness.models.entities import (
 from tabular_harness.services.agent_session_results import RunSpec, register_experiment_run_specs
 from tabular_harness.services.approach import store_text_artifact
 from tabular_harness.services.artifacts import LocalArtifactStore, artifact_primary_path
+from tabular_harness.services.baseline import average_precision
 from tabular_harness.services.experiment_evidence import register_experiment_evidence
 
 
@@ -46,6 +47,10 @@ def test_experiment_evidence_replays_oof_against_frozen_labels(tmp_path: Path) -
         assert saved["verification"]["metric_replay"]["status"] == "passed"
         assert saved["verification"]["metric_replay"]["replayed_aggregate_value"] == pytest.approx(1.0)
         assert len(saved["verification"]["metric_replay"]["fold_values"]) == 2
+        assert saved["verification"]["predictions"]["training_isolation"] == "not_attested"
+        assert leaderboard_evaluation_grade(db, run) == "formal"
+        run.metrics_json = dumps_json({"primary_metric_name": "roc_auc", "primary_metric_value": 0.7})
+        assert leaderboard_evaluation_grade(db, run) == "provisional"
         edges = list(
             db.scalars(
                 select(LineageEdge).where(
@@ -230,7 +235,7 @@ def test_experiment_evidence_replays_declared_validation_scope(tmp_path: Path) -
 
 
 def create_run_fixture(
-    db,
+    db: Session,
     *,
     store: LocalArtifactStore,
     project_id: str,
@@ -254,8 +259,8 @@ def create_run_fixture(
         project_id=project.id,
         asset_type="split_manifest",
         name="evaluation_split",
-        filename="split.json",
-        text="{}",
+        filename="split.csv",
+        text="row_index,fold\n0,0\n1,0\n2,1\n3,1\n",
         metadata={"project_id": project.id},
     )
     dataset = DatasetSnapshot(
@@ -334,3 +339,139 @@ def evidence_payload(*, run: ExperimentRun, oof_artifact: Artifact) -> dict[str,
         "learning": {"verdict": "supported", "remaining_uncertainty": "Small synthetic fixture."},
         "decision": {"action": "retain_and_refine"},
     }
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        "{}",
+        "row_index,fold\n0,1\n1,1\n2,0\n3,0\n",
+        "row_index,fold\n0,0\n1,0\n2,1\n2,1\n",
+        "row_index,fold\n0,0\n1,0\n2,1\n",
+        "row_index,fold\n0.1,0\n1,0\n2,1\n3,1\n",
+        "row_index,split,fold\n0,train,0\n1,train,0\n2,valid,1\n3,valid,1\n",
+    ],
+)
+def test_full_replay_requires_exact_frozen_folds(tmp_path: Path, manifest: str) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    Base.metadata.create_all(engine)
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    with sessionmaker(engine)() as db:
+        project, run, oof = create_run_fixture(db, store=store, project_id="mismatch")
+        split = db.get(SplitManifest, run.split_manifest_id)
+        assert split is not None
+        split.artifact_id = store_text_artifact(
+            db, store, project_id=project.id, asset_type="split_manifest", name="mismatch",
+            filename="bad.csv", text=manifest, metadata={},
+        ).id
+        with pytest.raises(ValueError, match="SplitManifest"):
+            register_experiment_evidence(
+                db, store=store, project=project, run=run,
+                payload=evidence_payload(run=run, oof_artifact=oof),
+            )
+
+
+def test_replay_rejects_modified_prediction_bytes(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    Base.metadata.create_all(engine)
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    with sessionmaker(engine)() as db:
+        project, run, oof = create_run_fixture(db, store=store, project_id="tamper")
+        path = artifact_primary_path(oof)
+        path.write_bytes(path.read_bytes().replace(b"0.9", b"0.8"))
+        with pytest.raises(ValueError, match="content hash"):
+            register_experiment_evidence(
+                db, store=store, project=project, run=run,
+                payload=evidence_payload(run=run, oof_artifact=oof),
+            )
+
+
+def test_average_precision_treats_ties_as_one_threshold() -> None:
+    for y in ([1, 0, 1, 0], [0, 1, 0, 1]):
+        assert average_precision(y, [0.8, 0.8, 0.2, 0.2]) == pytest.approx(0.5)
+        assert average_precision(y, [0.2] * 4) == pytest.approx(0.5)
+    assert average_precision([1, 0, 1], [1.0, 0.2, 0.2]) == pytest.approx(5 / 6)
+
+
+def test_repair_replays_evidence_without_creating_another_run(tmp_path: Path) -> None:
+    from tabular_harness.services.agent_session_results import (
+        experiment_acks_dir,
+        experiment_requests_dir,
+        process_experiment_result_requests,
+    )
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    Base.metadata.create_all(engine)
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    with sessionmaker(engine)() as db:
+        project, run, oof = create_run_fixture(db, store=store, project_id="p_repair")
+        workspace = tmp_path / "workspace"
+        session = AgentSession(
+            id="ags_repair", project_id=project.id, goal_text="Repair.", workspace_path=str(workspace),
+        )
+        db.add(session)
+        run.params_json = dumps_json({
+            "agent_session_id": session.id, "experiment_evidence_status": "invalid",
+            "experiment_evidence_error": "Invalid change_set", "model_id": "candidate",
+        })
+        original = run.metrics_json
+        evidence = evidence_payload(run=run, oof_artifact=oof)
+        evidence["decision"] = {"action": "defer", "next_question": "Does timing explain the effect?"}
+        experiment_requests_dir(workspace).mkdir(parents=True)
+
+        def submit(key: str, payload: dict[str, object]) -> str:
+            request = {
+                "schema_version": "tablex_experiment_result_request.v1",
+                "operation": "attach_evidence", "request_id": key,
+                "payload": {"run_id": run.id, "experiment_evidence": payload},
+            }
+            (experiment_requests_dir(workspace) / f"{key}.json").write_text(dumps_json(request))
+            assert process_experiment_result_requests(
+                db, store=store, project=project, session=session, workspace=workspace,
+            ) == []
+            db.commit()
+            ack = loads_json((experiment_acks_dir(workspace) / f"{key}.ack.json").read_text(), {})
+            return str(ack["status"])
+
+        assert submit("bad", {**evidence, "change_set": []}) == "failed"
+        assert submit("retry", evidence) == "succeeded"
+        params = loads_json(run.params_json, {})
+        assert params["experiment_evidence_status"] == "verified"
+        assert "experiment_evidence_error" not in params
+        assert run.metrics_json == original
+        assert submit("overwrite", evidence) == "failed"
+        assert db.scalars(select(ExperimentRun)).all() == [run]
+        history = loads_json((workspace / ".tablex/research_history.json").read_text(), {})
+        assert len(history["experiments"]) == 1
+        assert history["experiments"][0]["decision"] == evidence["decision"]
+        assert history["experiments"][0]["value"] == 1.0
+        assert history["experiments"][0]["folds"] == {"0": 1.0, "1": 1.0}
+
+
+def test_history_excludes_unknown_and_incomparable_scores(tmp_path: Path) -> None:
+    from tabular_harness.services.research_history import comparison, research_history
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    Base.metadata.create_all(engine)
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    with sessionmaker(engine)() as db:
+        project, run, oof = create_run_fixture(db, store=store, project_id="p_history")
+        artifact = register_experiment_evidence(
+            db, store=store, project=project, run=run, payload=evidence_payload(run=run, oof_artifact=oof),
+        )
+        db.commit()
+        assert not research_history(db, "p_unrelated")["experiments"]
+        item = research_history(db, project.id)["experiments"][0]
+        assert item["prediction_artifact_id"] == oof.id
+        assert item["prediction_digest"]
+        copy = comparison(item, {**item, "prediction_artifact_id": "another-file"})
+        assert copy and copy["identical_predictions"] and not copy["same_predictions_artifact"]
+        result = comparison(item, {**item, "value": 0.75, "folds": {"0": 1.0, "1": 0.5}})
+        assert result and result["fold_deltas"] == {"0": 0, "1": 0.5}
+        assert result["metric_delta"] == 0.25
+        for key in ("split_manifest_id", "coverage_scope", "metric", "evaluation_spec_id", "replay_status"):
+            assert comparison(item, {**item, key: "other"}) is None
+        artifact_primary_path(artifact).write_text("{}")
+        history = research_history(db, project.id)
+        assert history["unavailable_artifact_ids"] == [artifact.id]
+        assert history["experiments"] == []

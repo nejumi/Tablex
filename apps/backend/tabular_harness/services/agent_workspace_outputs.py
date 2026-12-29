@@ -255,7 +255,10 @@ def ingest_session_workspace_outputs_impl(
     process_evaluation_tool_requests_fn(db, store=store, project=project, session=session, workspace=workspace)
     if not project_session_still_registered_fn(db, project_id=project.id, session_id=session.id):
         return
+    from tabular_harness.services.team import process_team_requests
+
     process_research_plan_tool_requests_fn(db, store=store, project=project, session=session, workspace=workspace)
+    process_team_requests(db, project, session, workspace)
     if not project_session_still_registered_fn(db, project_id=project.id, session_id=session.id):
         return
     process_research_tool_requests_fn(db, store=store, project=project, session=session, workspace=workspace)

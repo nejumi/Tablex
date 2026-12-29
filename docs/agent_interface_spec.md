@@ -54,6 +54,12 @@ When the power button is ON:
 
 The runner must be able to keep working through data understanding, objective framing, research, evaluation design, modeling, error analysis, improvement ideas, reporting, and notebook authoring without waiting for harness-only pseudo-blockers.
 
+## Autonomous benchmark evaluation
+
+An autonomous run starts from a fresh session with the task, permitted data and documentation, evaluation contract, compute budget and the same general tools and skills as other tasks. The session owns hypothesis generation, feature design, joins, model selection, plan revisions, failure recovery, final prediction selection and reporting. Human solution hints, hand-edited candidates, investigator-selected retries or intermediate feedback from sealed labels disqualify a run from the unaided comparison. Keep assisted results separately.
+
+Freeze the system version and eligible resources before examining evaluation outcomes. Keep the evaluator, hidden outcomes, reference implementations, previous solutions and project-specific analysis outside the runner's accessible environment. Record inputs, interventions, tool access, failed attempts and the selected prediction hash before external scoring. Missing provenance leaves autonomy unverified. Evaluate optional autonomous retrieval in a separate condition. Test transfer on held-back tasks that were not used to tune the system.
+
 ## Research Plan
 
 Research Plan is a flexible living plan, not a fixed linear recipe.
@@ -66,6 +72,8 @@ Initial anchors are:
 - prior-knowledge research.
 
 After those anchors, Codex may add, remove, reorder, branch, or refine plan blocks. A block is complete only when the relevant artifact-backed output exists or Codex explicitly records that no useful output is needed. Creating a brief, context pack, or Skill reference is preparation, not completion.
+
+The displayed chapter order does not imply dependencies. An open plan has one current focus. Pending work may precede the focus or an evidence-backed completion, and a new finding may justify an eighth or later chapter. Preserve completed decisions and append follow-ups. A plan with no open work can be revised during a live turn. Never terminate the running process solely because a plan snapshot has no open work. Power OFF, safety and deletion still take priority.
 
 ## marimo
 
@@ -98,6 +106,8 @@ Research must preserve its provenance boundary. When the runner has internet acc
 Prediction starts from a registered model or pipeline, not from a separate AutoML-style workflow.
 
 - The primary user entrypoint is the relevant Leaderboard/model surface. A user should be able to choose a model, inspect its input contract, run a test prediction, start pilot validation, and request or download a local pipeline bundle without searching across tabs. Predict opens a visible focused workspace at the point of action; it must not silently render a panel outside the current viewport.
+- In a `register_runs` request use `payload.runs[].run_stage = "exploration"` for an ablation or negative result. It remains in run history and may supply evidence for a plan decision. No runtime, diagnostics notebook, or Leaderboard entry is required. Missing evidence remains unverified. Other stage values are rejected except `"candidate"`, the backward-compatible default. To advance a trial, submit a candidate with a fresh `source_key` and link the trial via `experiment_evidence.parent_run_id`. Never repurpose a prior source key or silently change an existing model.
+- To replay `full_labeled_dataset`, freeze one zero-based `row_index,fold` assignment per dataset row with at least two held-out folds. A `row_index,split` manifest uses `split_manifest_validation` with predictions only for labeled validation rows, using fold `valid` unless explicitly assigned. Coverage and score replay verify a prediction artifact at registration time. They cannot establish which rows were used to fit a model or a transformation. Only approved, matching primary metrics with verified replay can receive the formal evaluation grade.
 - Leaderboard membership is a prediction-enablement contract, not a synonym for either a successful experiment or a complete local distribution. Every promoted run must link a model-specific runtime that preserves fitted state, feature construction, preprocessing, dependency and input contracts, accepts target-free raw input, and passes the same isolated smoke invocation used by UI prediction. A score-only run remains visible in experiment history until this runtime is ready. Missing export files must not hide an otherwise prediction-enabled candidate or block scientific iteration.
 - Export-ready is a separate, user-triggered promotion. A complete local bundle adds the training entrypoint, usage documentation, dependency lock/requirements, self-test material, and claim/replay evidence needed for local training and prediction. The model menu starts this work asynchronously for the selected run. UI prediction and export must share the same canonical inference implementation.
 - A `prediction_pipeline` must be self-contained enough for Tablex to run a fixed smoke test using the same invocation shape as real prediction. If the pipeline declares multiple required tables, the self-test must use an input directory with fixtures for those tables.
@@ -134,3 +144,18 @@ At all times, users should know whose turn it is:
 - Stopped: power OFF is explicit and all active worker cards either disappear or show a cancelable terminal state.
 
 No UI surface should leave the user with "something happened, then nothing changed" as the visible result.
+
+## Team discussions
+
+The Team tab at `#/projects/<project_id>/team` combines the lead's public messages with project-scoped discussions. A discussion is a `team_review` job. The UI reads its persisted status and responses, including a partial answer if a later speaker fails. The main session continues working while the review runs.
+
+- `GET /api/projects/{project_id}/team` returns discussions, the latest 80 public lead messages, session availability, and run IDs started since the first human insight. The timestamp indicates possible exposure. It does not establish which advice affected a model.
+- `POST /api/projects/{project_id}/team` accepts a mode, optional locale, and up to 2,000 characters of text. A successful request returns a job ID and HTTP 202. A local worker or an external worker handling `team_review` must be running.
+- `question` requires a message. An optional `parent_id` links to an earlier discussion in the same project. The reviewers can read up to four ancestors. `review` takes no message. Both modes stay in the team feed. The main session receives neither the question nor the replies.
+- `insight` requires an active lead. The human message goes to that session's inbox immediately. After the review, the team replies go to the same session if it is still active. A delivery receipt records a file written to the inbox. Only an explicit lead response represents a decision.
+- `PUT /api/projects/{project_id}/team/consultations` with `{"enabled":true}` lets the active Full Auto lead request reviews. The setting is recorded in the session transcript. Each new session starts with the host default, off unless `TABLEX_TEAM_REVIEWS=1`. Switching off interrupts active lead consultations. Powering off stops all agent work. Team messages never restart a session.
+- Each review invokes two ephemeral read-only Codex processes. Mio proposes a domain explanation. Ren sees Mio's actual answer and challenges it. Inputs include a bounded set of table headers, the latest public lead updates, relevant conversation, and up to 20 registered experiments. The service validates references against those experiments. A reference confirms identity, not the speaker's interpretation. Shell, web search and MCP tools are disabled. Keep sensitive data out of public messages.
+
+When enabled, submit a unique `.tablex/requests/team/<id>.json` with `{"action":"consult","message":"...","locale":"ja-JP"}`. The ack in `.tablex/acks/team/<id>.ack.json` identifies the discussion. Only one lead request may be outstanding at a time. Continue other work while the reviewers respond. Read the inbox observation of type `team_review`. Treat proposed mechanisms as hypotheses.
+
+For an insight or consultation, reply once using a new request filename. Include `action` set to `resolve`, `discussion` set to the job ID, `decision` set to `test`, `defer` or `decline`, a public `reason`, and a specific `next` comparison or reopening condition. Record actual work and results via Research Plan `record_subtask` and experiment evidence. A proposed test carries no claim that it ran.

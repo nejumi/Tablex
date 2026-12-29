@@ -27,8 +27,8 @@ def codex_harness_config_args(
     web_search_enabled: bool = False,
 ) -> tuple[str, ...]:
     args = list(CODEX_HARNESS_CONFIG_ARGS)
-    if web_search_enabled:
-        args.extend(["-c", 'web_search="live"'])
+    # An omitted mode may enable cached search even in a network-isolated run.
+    args.extend(["-c", 'web_search="live"' if web_search_enabled else 'web_search="disabled"'])
     return tuple(args)
 
 
@@ -1390,6 +1390,13 @@ def write_tablex_codex_config(
     ]
     if host_codex_home is not None:
         filesystem_permissions.append((host_codex_home.resolve(), "none"))
+    # Keep evaluator resources out of a blind run. Only the host configures these
+    # paths. They are never supplied as project text or copied into the workspace.
+    for entry in os.environ.get("TABLEX_RUNNER_EXCLUDE_PATHS", "").split(os.pathsep):
+        if entry:
+            excluded = Path(entry).expanduser().resolve()
+            if excluded not in {path for path, _ in filesystem_permissions}:
+                filesystem_permissions.append((excluded, "none"))
     lines = [
         "default_permissions = \"workspace\"",
         "approval_policy = \"never\"",

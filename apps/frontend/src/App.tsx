@@ -1,4 +1,5 @@
 import React from "react";
+import { TeamTab } from "./components/TeamTab";
 import { englishMessages, japaneseMessages, type LocaleMessages } from "./copy";
 import { LocaleContext, useLocale } from "./locale";
 import { ResearchPlanTimeline, primaryResearchPlanFocusBlock, researchPlanBlockRuntimeAwareStatusLabel, researchPlanStatusLabel } from "./components/ResearchPlanTimeline";
@@ -505,7 +506,7 @@ import type {
 } from "./types";
 const apiBase = import.meta.env.VITE_API_BASE ?? "";
 const docsBaseUrl = normalizeDocsBaseUrl(import.meta.env.VITE_DOCS_BASE_URL ?? "https://nejumi.github.io/Tablex/");
-const topLevelTabIds = new Set<Tab>(["Home", "Data", "Insight", "Evaluation", "Leaderboard", "Assets"]);
+const topLevelTabIds = new Set<Tab>(["Home", "Data", "Insight", "Team", "Evaluation", "Leaderboard", "Assets"]);
 const hiddenLegacyTabIds = new Set<Tab>(["Overview", "Approach", "Raw"]);
 const primaryTabItems = tabItems.filter((item) => topLevelTabIds.has(item.id));
 const supportingTabItems = tabItems.filter((item) => !topLevelTabIds.has(item.id) && !hiddenLegacyTabIds.has(item.id));
@@ -1101,6 +1102,7 @@ function buildFocusRecommendation({
 }
 
 type AppRoute = {
+  team?: boolean;
   viewMode: "portal" | "project";
   projectId: string | null;
 };
@@ -1114,7 +1116,7 @@ function routeFromLocationHash(): AppRoute {
   const hash = window.location.hash || "";
   const match = hash.match(/^#\/projects\/([^/?#]+)/);
   if (!match) return { viewMode: "portal", projectId: null };
-  return { viewMode: "project", projectId: decodeURIComponent(match[1]) };
+  return { viewMode: "project", projectId: decodeURIComponent(match[1]), team: hash.slice(match[0].length) === "/team" };
 }
 
 function writeAppRoute(route: AppRoute) {
@@ -1128,7 +1130,7 @@ export function App() {
   const [projects, setProjects] = React.useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = React.useState<string | null>(initialRoute.projectId);
   const [viewMode, setViewMode] = React.useState<"portal" | "project">(initialRoute.viewMode);
-  const [tab, setTab] = React.useState<Tab>("Home");
+  const [tab, setTab] = React.useState<Tab>(initialRoute.team ? "Team" : "Home");
   const [userSettings, setUserSettings] = React.useState<UserSettings>(() => loadUserSettings());
   const [dynamicLocalePacks, setDynamicLocalePacks] = React.useState<LocalePack[]>(() => loadDynamicLocalePacks());
   const [authStatus, setAuthStatus] = React.useState<AuthStatus | null>(null);
@@ -1189,7 +1191,7 @@ export function App() {
       const route = routeFromLocationHash();
       setSelectedProjectId(route.projectId);
       setViewMode(route.viewMode);
-      if (route.viewMode === "project") setTab("Home");
+      if (route.viewMode === "project") setTab(route.team ? "Team" : "Home");
     }
     window.addEventListener("hashchange", syncRouteFromHash);
     window.addEventListener("popstate", syncRouteFromHash);
@@ -1198,6 +1200,14 @@ export function App() {
       window.removeEventListener("popstate", syncRouteFromHash);
     };
   }, []);
+
+  React.useEffect(() => {
+    if (viewMode !== "project" || !selectedProjectId) return;
+    const route = routeFromLocationHash();
+    if (route.projectId !== selectedProjectId || route.team === (tab === "Team")) return;
+    const hash = "#/projects/" + encodeURIComponent(selectedProjectId) + (tab === "Team" ? "/team" : "");
+    window.history.replaceState(null, "", hash);
+  }, [selectedProjectId, viewMode, tab]);
 
   const refreshAuth = React.useCallback(async () => {
     if (authRefreshPromiseRef.current) {
@@ -1564,7 +1574,9 @@ export function App() {
               )}
             </div>
             <h1>{activeProject ? activeProject.name : text.portalTitle}</h1>
-            <p>{activeProject ? activeProject.description || text.projectDescription : text.portalSubtitle}</p>
+            {(!activeProject || tab !== "Team") && (
+              <p>{activeProject ? activeProject.description || text.projectDescription : text.portalSubtitle}</p>
+            )}
           </div>
           <div className="topbar-actions">
             {authStatus.auth_enabled && authStatus.user ? (
@@ -3407,7 +3419,7 @@ function ProjectDetail({
     <>
       <section className="detail">
         {error ? <div className="banner danger">{error}</div> : null}
-        <AgentActivityRail
+        {tab !== "Team" && <AgentActivityRail
           text={text}
           projectName={effectiveProject.name}
           jobs={jobs}
@@ -3421,7 +3433,7 @@ function ProjectDetail({
             requestArtifactPreview(artifactId, targetTab, anchor ?? null);
             navigateToTarget(targetTab, anchor ?? null);
           }}
-        />
+        />}
       {tab === "Home" && (
         <HomeTab
           project={effectiveProject}
@@ -3467,6 +3479,10 @@ function ProjectDetail({
           onAutonomyModeChange={(mode) => void changeAutonomyMode(mode)}
           onAutonomyPowerToggle={() => void toggleAutonomyPower()}
         />
+      )}
+      {tab === "Team" && (
+        <TeamTab key={project.id} projectId={project.id} api={api} locale={displayLocale}
+          onEvidence={runId => navigateToTarget("Leaderboard", "team-run-" + runId)} />
       )}
       {tab === "Raw" && (
         <RawTab

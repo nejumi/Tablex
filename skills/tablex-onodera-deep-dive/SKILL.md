@@ -17,7 +17,7 @@ This is craft guidance for Codex. Do not turn it into harness-side rules, keywor
 
 Reach for this skill when the dataset contains:
 
-- Entity IDs: `user_id`, `customer_id`, `SK_ID_CURR`, `account_id`, `company_id`, `device_id`, `patient_id`, `session_id`, `order_id`, `product_id`, or similar.
+- Entity IDs: `user_id`, `customer_id`, `account_id`, `company_id`, `device_id`, `patient_id`, `session_id`, `order_id`, `product_id`, or similar.
 - Repeated observations per entity, item, pair, group, or time period.
 - Sequence, recency, frequency, churn, reorder, default, fraud, anomaly, recommendation, retention, or lifecycle behavior.
 - A model result that is hard to explain from aggregate tables alone.

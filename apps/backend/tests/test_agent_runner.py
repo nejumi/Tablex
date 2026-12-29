@@ -473,3 +473,20 @@ def test_codex_safe_env_uses_explicit_tablex_codex_home(tmp_path: Path, monkeypa
     assert env["CODEX_HOME"] == str(runtime_codex_home.resolve())
     assert (runtime_codex_home / "auth.json").is_symlink()
     assert (runtime_codex_home / "auth.json").resolve() == (host_codex_home / "auth.json").resolve()
+
+
+def test_sandbox_excludes_host_evaluation_paths(tmp_path: Path, monkeypatch: Any) -> None:
+    import os
+
+    workspace = tmp_path / "workspace"
+    sealed = tmp_path / "sealed"
+    answers = tmp_path / "reference"
+    monkeypatch.setenv("TABLEX_CODEX_HOME", str(tmp_path / "runtime"))
+    monkeypatch.setenv("TABLEX_RUNNER_EXCLUDE_PATHS", os.pathsep.join((str(sealed), str(answers), str(sealed))))
+    env = safe_env(workspace, network_enabled=False)
+    assert "TABLEX_RUNNER_EXCLUDE_PATHS" not in env
+    profile = (Path(env["CODEX_HOME"]) / "config.toml").read_text()
+    for hidden in (sealed, answers):
+        assert profile.count(f'"{hidden.resolve()}" = "none"') == 1
+    assert f'"{workspace.resolve()}" = "write"' in profile
+    assert "[permissions.workspace.network]" not in profile

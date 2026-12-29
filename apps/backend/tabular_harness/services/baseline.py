@@ -2790,10 +2790,14 @@ def average_precision(y_true: list[int], scores: list[float]) -> float:
     ordered = sorted(zip(scores, y_true, strict=True), key=lambda item: item[0], reverse=True)
     true_positives = 0
     precision_sum = 0.0
-    for rank, (_, label) in enumerate(ordered, start=1):
-        if label:
-            true_positives += 1
-            precision_sum += true_positives / rank
+    # Each threshold contributes once, after including *all* rows tied at that score.
+    gained = 0
+    for rank, (score, label) in enumerate(ordered, start=1):
+        true_positives += label
+        gained += label
+        if rank == len(ordered) or ordered[rank][0] != score:
+            precision_sum += gained * true_positives / rank
+            gained = 0
     return precision_sum / positives
 
 

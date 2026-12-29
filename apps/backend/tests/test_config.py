@@ -29,6 +29,8 @@ def test_codex_harness_config_args_can_enable_main_session_research_network() ->
     assert "sandbox_workspace_write.network_access=true" not in disabled_args
     assert "--enable" not in disabled_args
     assert 'web_search="live"' not in disabled_args
-    assert "sandbox_workspace_write.network_access=true" in enabled_args
+    assert 'web_search="disabled"' in disabled_args
+    # Filesystem and socket permissions live in the named sandbox profile.
+    assert "sandbox_workspace_write.network_access=true" not in enabled_args
     assert "--enable" not in enabled_args
     assert 'web_search="live"' in enabled_args

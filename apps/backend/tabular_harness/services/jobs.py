@@ -39,6 +39,7 @@ JOB_TYPES = {
     "stop_autonomous_loop",
     "run_agent_task",
     "agent_chat_turn",
+    "team_review",
     "run_planned_agent_task_codex",
     "run_planned_agent_task_stub",
     "validate_model_package",
@@ -91,6 +92,7 @@ TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "timed_out"}
 RUNNABLE_STATUSES = {"queued"}
 POWER_CONTROLLED_JOB_TYPES = {
     "agent_chat_turn",
+    "team_review",
     "continue_autonomous_session",
     "run_agent_compute",
     "run_agent_task",
@@ -100,6 +102,7 @@ APPROVAL_REQUIRED_JOB_TYPES = {"run_agent_task"}
 JOB_LOCK_EXPIRY_SECONDS = 10 * 60
 STALE_RUNNING_JOB_TIMEOUT_SECONDS = {
     "agent_chat_turn": 5 * 60,
+    "team_review": 6 * 60,
     "continue_autonomous_session": 10 * 60,
     # Planned Codex tasks run with a 30-minute execution policy. The extra
     # grace period covers workspace ingestion and worker cleanup after Codex exits.
@@ -114,17 +117,20 @@ def project_agent_power_was_explicitly_stopped(db: Session, project: Project) ->
         return False
     if project.status == "deleting":
         return True
-    stop_job_id = db.scalar(
-        select(Job.id)
+    # A completed restart supersedes an earlier pause even after the phase returns to IDLE.
+    latest = db.scalar(
+        select(Job.job_type)
         .where(
             Job.project_id == project.id,
-            Job.job_type == "stop_autonomous_loop",
-            Job.status != "cancelled",
+            or_(
+                (Job.job_type == "stop_autonomous_loop") & (Job.status != "cancelled"),
+                (Job.job_type == "start_autonomous_loop") & (Job.status == "succeeded"),
+            ),
         )
-        .order_by(Job.created_at.desc())
+        .order_by(Job.created_at.desc(), Job.job_type.desc())
         .limit(1)
     )
-    return stop_job_id is not None
+    return latest == "stop_autonomous_loop"
 
 
 def create_job(

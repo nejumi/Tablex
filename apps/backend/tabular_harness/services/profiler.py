@@ -291,13 +291,13 @@ def choose_profile_mode(
     return bool(reasons), reasons or ["within_full_profile_thresholds"]
 
 
-def read_sql(path: Path) -> str:
+def read_sql(path: Path, *, strict: bool = False) -> str:
     suffix = path.suffix.lower()
     literal = sql_literal(str(path))
     if suffix == ".parquet":
         return f"read_parquet({literal})"
     if suffix == ".csv":
-        return f"read_csv_auto({literal}, sample_size=-1, ignore_errors=true)"
+        return f"read_csv_auto({literal}, sample_size=-1, ignore_errors={str(not strict).lower()})"
     raise ValueError("Only CSV and Parquet uploads are supported")
 
 

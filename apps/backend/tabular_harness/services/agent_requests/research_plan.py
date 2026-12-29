@@ -15,8 +15,10 @@ from tabular_harness.services.research_plans import (
     ResearchPlanValidationError,
     attach_research_plan_artifact,
     commit_research_plan_revision,
+    latest_research_plan_revision,
     request_research_plan_human_attention,
     research_plan_current_work_payload,
+    research_plan_revision_document,
     set_research_plan_current_work,
 )
 
@@ -82,7 +84,9 @@ def process_research_plan_tool_requests(
                     f"Unsupported ResearchPlan request schema_version: {schema_version or '<missing>'}; expected {expected}"
                 )
             operation = str(payload.get("operation") or payload.get("tool") or "").strip()
-            body = payload.get("payload") if isinstance(payload.get("payload"), dict) else payload
+            body = payload.get("payload", payload)
+            if not isinstance(body, dict):
+                raise ValueError("ResearchPlan payload must be an object")
             result = execute_research_plan_tool_request(
                 db,
                 project=project,
@@ -266,6 +270,7 @@ def research_plan_failed_ack(
 def research_plan_request_processing_order(path: Path) -> tuple[int, str]:
     priority = {
         "commit_revision": 0,
+        "record_subtask": 1,
         "attach_artifact": 1,
         "set_current_work": 2,
         "request_human_attention": 3,
@@ -280,6 +285,65 @@ def research_plan_request_processing_order(path: Path) -> tuple[int, str]:
         return (99, path.name)
 
 
+def record_research_subtask(db: Session, project: Project, payload: dict[str, Any]) -> dict[str, Any]:
+    """Apply one agent-authored finding to the latest plan without rebuilding other chapters."""
+    node_id, warnings = research_plan_request_node_id(payload)
+    subtask = payload.get("subtask")
+    if not isinstance(subtask, dict):
+        raise ValueError("payload.subtask is required")
+    key = optional_nonempty_string(subtask, "id")
+    title = optional_nonempty_string(subtask, "title")
+    reason = optional_nonempty_string(payload, "reason")
+    if not key or not title or not reason:
+        raise ValueError("record_subtask requires subtask.id, subtask.title and a reason")
+    if subtask.get("status") not in ("pending", "active", "done", "skipped", "blocked", "waiting"):
+        raise ValueError("Invalid subtask status")
+    revision = latest_research_plan_revision(db, project_id=project.id)
+    if revision is None:
+        raise ValueError("An active plan is required before recording a subtask")
+    expected = optional_nonempty_string(payload, "parent_revision_id")
+    if expected and expected != revision.id:
+        raise ValueError(f"Stale plan revision. Reconcile with active revision {revision.id}")
+    artifact_id = optional_nonempty_string(payload, "artifact_id")
+    if artifact_id:
+        artifact = db.get(Artifact, artifact_id)
+        if artifact is None or artifact.project_id != project.id:
+            raise ValueError("artifact_id does not belong to this project")
+    doc = research_plan_revision_document(revision)
+    block = next((b for b in doc.get("timeline_blocks", []) if b.get("id") == node_id), None)
+    if block is None:
+        raise ValueError("record_subtask requires a visible chapter id")
+    tasks = block.setdefault("subtasks", [])
+    if not isinstance(tasks, list):
+        raise ValueError("Chapter subtasks must be a list")
+    matches = [t for t in tasks if isinstance(t, dict) and t.get("id") == key]
+    if len(matches) > 1:
+        raise ValueError("Subtask id is ambiguous in the selected chapter")
+    if matches and not expected and {**matches[0], **subtask} != matches[0]:
+        raise ValueError(f"Updating an existing subtask requires parent_revision_id {revision.id}")
+    if not matches:
+        tasks.append({**subtask, "id": key})
+    else:
+        matches[0].update({**subtask, "id": key})
+    result = commit_research_plan_revision(
+        db, project_id=project.id, document=doc, author_type="codex", reason=reason,
+        parent_revision_id=revision.id, strict_validation=True,
+        metadata={"operation": "record_subtask", "node_id": node_id, "subtask_id": key},
+    )
+    if result.plan.active_revision_id != result.revision.id:
+        raise ValueError("This matches a historical plan. Reconcile with the current revision")
+    if artifact_id:
+        attach_research_plan_artifact(
+            db, project_id=project.id, node_id=node_id, revision_id=result.revision.id,
+            artifact_id=artifact_id, metadata={"subtask_id": key},
+        )
+    return {
+        "revision_id": result.revision.id, "revision_index": result.revision.revision_index,
+        "created": result.created, "node_id": node_id, "subtask_id": key,
+        "compatibility_warnings": warnings,
+    }
+
+
 def execute_research_plan_tool_request(
     db: Session,
     *,
@@ -289,6 +353,9 @@ def execute_research_plan_tool_request(
     payload: dict[str, Any],
     latest_artifact_for_workspace_path_fn: LatestArtifactForWorkspacePath,
 ) -> dict[str, Any]:
+    if operation == "record_subtask":
+        with db.begin_nested():
+            return record_research_subtask(db, project, payload)
     if operation == "commit_revision":
         compatibility_warnings: list[str] = []
         document = payload.get("document")

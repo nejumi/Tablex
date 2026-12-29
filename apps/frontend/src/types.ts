@@ -3,6 +3,7 @@ export const tabItems = [
   { id: "Overview", labelKey: "tabOverview" },
   { id: "Data", labelKey: "tabData" },
   { id: "Insight", labelKey: "tabInsight" },
+  { id: "Team", labelKey: "tabTeam" },
   { id: "Understanding", labelKey: "tabUnderstanding" },
   { id: "Assumptions", labelKey: "tabAssumptions" },
   { id: "Evaluation", labelKey: "tabEvaluation" },

@@ -57,6 +57,11 @@ def ensure_sqlite_mvp_columns(engine: Engine) -> None:
     inspector = inspect(engine)
     table_names = set(inspector.get_table_names())
     with engine.begin() as connection:
+        for table_name in ("evaluation_candidates", "evaluation_specs"):
+            if table_name in table_names and "split_params_json" not in {
+                column["name"] for column in inspector.get_columns(table_name)
+            }:
+                connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN split_params_json TEXT NOT NULL DEFAULT '{{}}'"))
         if "projects" in table_names:
             existing = {column["name"] for column in inspector.get_columns("projects")}
             additions = {

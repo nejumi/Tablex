@@ -20,6 +20,7 @@ dependencies = [
   "matplotlib>=3.8",
   "pandas>=2.2",
   "plotly>=5.22",
+  "psutil>=5.9",
   "python-multipart>=0.0.9",
   "scikit-learn>=1.4",
   "setuptools>=68",
@@ -66,7 +67,7 @@ warn_unused_configs = true
 exclude = ["alembic/"]
 
 [[tool.mypy.overrides]]
-module = ["joblib.*", "lightgbm.*", "scipy.*", "sklearn.*", "xgboost.*"]
+module = ["joblib.*", "lightgbm.*", "psutil.*", "scipy.*", "sklearn.*", "xgboost.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
